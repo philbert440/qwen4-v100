@@ -1,0 +1,12 @@
+{
+  "finished": 198,
+  "expected": 198,
+  "correct": 169,
+  "strict_acc": 0.8535353535353535,
+  "lenient_correct": 169,
+  "lenient_acc": 0.8535353535353535,
+  "truncated": 8,
+  "parse_fail": 6,
+  "errors": 0,
+  "first_last_disagree": 0
+}

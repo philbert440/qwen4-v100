@@ -1,0 +1,79 @@
+{
+  "label": "tp2_hc2_c4",
+  "concurrency": 4,
+  "temperature": 0.0,
+  "prompt_tokens": 276,
+  "completion_tokens": 1024,
+  "ttft_s": 0.4602,
+  "wall_s": 2.5512,
+  "decode_tok_s": 487.79,
+  "per_req_decode_tok_s": 144.59,
+  "spec_acceptance_rate_pct": 27.87,
+  "spec_mean_accept_length": 2.95,
+  "requests": [
+    {
+      "prompt_tokens": 69,
+      "completion_tokens": 256,
+      "ttft_s": 0.1941,
+      "total_s": 2.5471,
+      "decode_s": 2.3529,
+      "decode_tok_s": 108.38
+    },
+    {
+      "prompt_tokens": 69,
+      "completion_tokens": 256,
+      "ttft_s": 0.4952,
+      "total_s": 2.1558,
+      "decode_s": 1.6606,
+      "decode_tok_s": 153.56
+    },
+    {
+      "prompt_tokens": 69,
+      "completion_tokens": 256,
+      "ttft_s": 0.4942,
+      "total_s": 2.2661,
+      "decode_s": 1.7719,
+      "decode_tok_s": 143.91
+    },
+    {
+      "prompt_tokens": 69,
+      "completion_tokens": 256,
+      "ttft_s": 0.6571,
+      "total_s": 2.1354,
+      "decode_s": 1.4783,
+      "decode_tok_s": 172.49
+    }
+  ],
+  "gpu_before": [
+    {
+      "gpu": 0,
+      "temp_gpu_c": 33.0,
+      "temp_mem_c": 31.0,
+      "sm_mhz": 1530.0,
+      "power_w": 89.15
+    },
+    {
+      "gpu": 3,
+      "temp_gpu_c": 34.0,
+      "temp_mem_c": 31.0,
+      "sm_mhz": 1530.0,
+      "power_w": 70.01
+    }
+  ],
+  "gpu_after": [
+    {
+      "gpu": 0,
+      "temp_gpu_c": 35.0,
+      "temp_mem_c": 33.0,
+      "sm_mhz": 1530.0,
+      "power_w": 76.36
+    },
+    {
+      "gpu": 3,
+      "temp_gpu_c": 35.0,
+      "temp_mem_c": 33.0,
+      "sm_mhz": 1530.0,
+      "power_w": 70.5
+    }
+  ]
+}

@@ -1,0 +1,3600 @@
+diff --git a/csrc/custom_all_reduce.cu b/csrc/custom_all_reduce.cu
+index ebd75ea..332c8d4 100644
+--- a/csrc/custom_all_reduce.cu
++++ b/csrc/custom_all_reduce.cu
+@@ -1003,10 +1003,12 @@ void sm70_qwen38_hc_replicated(torch::Tensor input, torch::Tensor packed_down,
+ #else
+   TORCH_CHECK(input.is_cuda(), "Replicated batch HC requires CUDA");
+   const at::cuda::OptionalCUDAGuard guard(device_of(input));
++  const int64_t kd = input.size(1);
+   TORCH_CHECK(vllm::custom_allreduce_current_device_is_sm70() &&
+-                  input.dim() == 2 && input.size(0) >= 2 &&
+-                  input.size(0) <= 20 && input.size(1) == 10240,
+-              "Replicated batch HC requires SM70 [2..20, 10240] input");
++                  input.dim() == 2 &&
++                  ((kd == 10240 && input.size(0) >= 2 && input.size(0) <= 20) ||
++                   (kd == 8192 && input.size(0) >= 1 && input.size(0) <= 64)),
++              "Replicated batch HC requires SM70 [2..20, 10240] or [1..64, 8192] input");
+   const int m = input.size(0);
+   for (const auto& tensor :
+        {input, packed_down, packed_up, lora, output, injection})
+@@ -1015,32 +1017,58 @@ void sm70_qwen38_hc_replicated(torch::Tensor input, torch::Tensor packed_down,
+                     tensor.is_contiguous() &&
+                     reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0,
+                 "Replicated batch HC requires aligned contiguous FP16 tensors");
+-  TORCH_CHECK(packed_down.sizes() == at::IntArrayRef({11, 640, 2, 32, 8}) &&
+-                  packed_up.sizes() == at::IntArrayRef({320, 20, 2, 4, 8, 8}) &&
+-                  lora.sizes() == at::IntArrayRef({m, 320}) &&
+-                  output.sizes() == at::IntArrayRef({m, 2560}) &&
+-                  injection.sizes() == at::IntArrayRef({m, 4}) &&
+-                  partials.is_cuda() && partials.device() == input.device() &&
++  TORCH_CHECK(partials.is_cuda() && partials.device() == input.device() &&
+                   partials.scalar_type() == at::kFloat &&
+-                  partials.is_contiguous() &&
+-                  partials.sizes() == at::IntArrayRef({20, m, 352}),
+-              "Invalid replicated batch HC geometry");
++                  partials.is_contiguous(),
++              "Replicated batch HC partials must be contiguous FP32 CUDA");
+   const auto stream = c10::cuda::getCurrentCUDAStream().stream();
+-  vllm::qwen38_hc_batch::hc_down_partials<false, 1, false, 352>
+-      <<<dim3(11, (m + 7) / 8, 20), 32, 0, stream>>>(
+-          reinterpret_cast<const half*>(input.data_ptr()),
+-          reinterpret_cast<const half*>(packed_down.data_ptr()),
+-          partials.data_ptr<float>(), m);
+-  vllm::qwen38_hc_batch::
+-      down_replicated_reduce<<<(m * 324 + 127) / 128, 128, 0, stream>>>(
+-          partials.data_ptr<float>(), reinterpret_cast<half*>(lora.data_ptr()),
+-          reinterpret_cast<half*>(injection.data_ptr()), m);
+-  vllm::qwen38_hc_batch::hc_up_batch<false, 1, 4, true>
+-      <<<dim3(320, (m + 7) / 8), 32, 0, stream>>>(
+-          reinterpret_cast<const half*>(lora.data_ptr()),
+-          reinterpret_cast<const half*>(packed_up.data_ptr()),
+-          reinterpret_cast<const half*>(input.data_ptr()),
+-          reinterpret_cast<half*>(output.data_ptr()), m, 2560, 0);
++  if (kd == 10240) {
++    TORCH_CHECK(packed_down.sizes() == at::IntArrayRef({11, 640, 2, 32, 8}) &&
++                    packed_up.sizes() == at::IntArrayRef({320, 20, 2, 4, 8, 8}) &&
++                    lora.sizes() == at::IntArrayRef({m, 320}) &&
++                    output.sizes() == at::IntArrayRef({m, 2560}) &&
++                    injection.sizes() == at::IntArrayRef({m, 4}) &&
++                    partials.sizes() == at::IntArrayRef({20, m, 352}),
++                "Invalid replicated batch HC geometry");
++    vllm::qwen38_hc_batch::hc_down_partials<false, 1, false, 352>
++        <<<dim3(11, (m + 7) / 8, 20), 32, 0, stream>>>(
++            reinterpret_cast<const half*>(input.data_ptr()),
++            reinterpret_cast<const half*>(packed_down.data_ptr()),
++            partials.data_ptr<float>(), m);
++    vllm::qwen38_hc_batch::down_replicated_reduce<320, 352, 20>
++        <<<(m * 324 + 127) / 128, 128, 0, stream>>>(
++            partials.data_ptr<float>(), reinterpret_cast<half*>(lora.data_ptr()),
++            reinterpret_cast<half*>(injection.data_ptr()), m);
++    vllm::qwen38_hc_batch::hc_up_batch<false, 1, 4, true>
++        <<<dim3(320, (m + 7) / 8), 32, 0, stream>>>(
++            reinterpret_cast<const half*>(lora.data_ptr()),
++            reinterpret_cast<const half*>(packed_up.data_ptr()),
++            reinterpret_cast<const half*>(input.data_ptr()),
++            reinterpret_cast<half*>(output.data_ptr()), m, 2560, 0);
++  } else {
++    TORCH_CHECK(packed_down.sizes() == at::IntArrayRef({9, 512, 2, 32, 8}) &&
++                    packed_up.sizes() == at::IntArrayRef({256, 16, 2, 4, 8, 8}) &&
++                    lora.sizes() == at::IntArrayRef({m, 256}) &&
++                    output.sizes() == at::IntArrayRef({m, 2048}) &&
++                    injection.sizes() == at::IntArrayRef({m, 4}) &&
++                    partials.sizes() == at::IntArrayRef({16, m, 288}),
++                "Invalid replicated H=2048 batch HC geometry");
++    vllm::qwen38_hc_batch::hc_down_partials<false, 1, false, 288, false, 8192>
++        <<<dim3(9, (m + 7) / 8, 16), 32, 0, stream>>>(
++            reinterpret_cast<const half*>(input.data_ptr()),
++            reinterpret_cast<const half*>(packed_down.data_ptr()),
++            partials.data_ptr<float>(), m);
++    vllm::qwen38_hc_batch::down_replicated_reduce<256, 288, 16>
++        <<<(m * 260 + 127) / 128, 128, 0, stream>>>(
++            partials.data_ptr<float>(), reinterpret_cast<half*>(lora.data_ptr()),
++            reinterpret_cast<half*>(injection.data_ptr()), m);
++    vllm::qwen38_hc_batch::hc_up_batch<false, 1, 4, true, false, 2048, 256>
++        <<<dim3(256, (m + 7) / 8), 32, 0, stream>>>(
++            reinterpret_cast<const half*>(lora.data_ptr()),
++            reinterpret_cast<const half*>(packed_up.data_ptr()),
++            reinterpret_cast<const half*>(input.data_ptr()),
++            reinterpret_cast<half*>(output.data_ptr()), m, 2048, 0);
++  }
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ #endif
+ }
+diff --git a/csrc/sm70_qwen38_hc_batch.cuh b/csrc/sm70_qwen38_hc_batch.cuh
+index f0e1eb8..212bf3b 100644
+--- a/csrc/sm70_qwen38_hc_batch.cuh
++++ b/csrc/sm70_qwen38_hc_batch.cuh
+@@ -37,11 +37,12 @@ __device__ __forceinline__ float sigmoid(float x) {
+ // PairRows shares the same 16-byte weight load across two independent M8
+ // accumulators. The K sequence in each accumulator is unchanged.
+ template <bool PairRows, int Warps, int Unroll, bool FuseMix,
+-          bool FullOutput = false>
++          bool FullOutput = false, int HD = 2560, int LORA = 320>
+ __device__ __forceinline__ void hc_up_batch_body(
+     const half* __restrict__ lora, const half* __restrict__ packed,
+     const half* __restrict__ branches, half* __restrict__ out, int rows,
+     int hidden, int hidden_offset, int block_x, int block_y) {
++  constexpr int kLoraGroups = LORA / 16;
+   const int lane = threadIdx.x % 32;
+   const int warp = threadIdx.x / 32;
+   const int tile = block_x * Warps + warp;
+@@ -50,10 +51,10 @@ __device__ __forceinline__ void hc_up_batch_body(
+   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+   const int branch = (lane >> 2) & 3;
+   const int col = branch * 8 + r;
+-  const half* w = packed + static_cast<size_t>(tile) * 320 * 32;
++  const half* w = packed + static_cast<size_t>(tile) * LORA * 32;
+   float accum[PairRows ? 2 : 1][8] = {};
+ #pragma unroll Unroll
+-  for (int g = 0; g < 20; ++g) {
++  for (int g = 0; g < kLoraGroups; ++g) {
+     const uint4 lo = *reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8);
+     const uint4 hi =
+         *reinterpret_cast<const uint4*>(w + (g * 64 + 32 + col) * 8);
+@@ -62,7 +63,7 @@ __device__ __forceinline__ void hc_up_batch_body(
+       const int row = (group + p) * 8 + r;
+       uint4 a = make_uint4(0, 0, 0, 0), b = a;
+       if (row < rows) {
+-        const half* x = lora + row * 320 + g * 16;
++        const half* x = lora + row * LORA + g * 16;
+         a = *reinterpret_cast<const uint4*>(x);
+         b = *reinterpret_cast<const uint4*>(x + 8);
+       }
+@@ -86,7 +87,7 @@ __device__ __forceinline__ void hc_up_batch_body(
+         float v = 0.0f;
+         if (row < rows) {
+           v = __half2float(
+-              branches[row * 10240 + branch * 2560 + hidden_offset + h]);
++              branches[row * (4 * HD) + branch * HD + hidden_offset + h]);
+         }
+         const float s = sigmoid(gate_f);
+         float mixed = 0.0f;
+@@ -99,7 +100,7 @@ __device__ __forceinline__ void hc_up_batch_body(
+         }
+         if (branch == 0 && row < rows) {
+           const int offset =
+-              FullOutput ? row * 2560 + hidden_offset + h : row * hidden + h;
++              FullOutput ? row * HD + hidden_offset + h : row * hidden + h;
+           out[offset] = __float2half_rn(div_full(mixed, 4.0f));
+         }
+       } else if (row < rows) {
+@@ -110,17 +111,17 @@ __device__ __forceinline__ void hc_up_batch_body(
+ }
+ 
+ template <bool PairRows, int Warps, int Unroll, bool FuseMix,
+-          bool FullOutput = false>
++          bool FullOutput = false, int HD = 2560, int LORA = 320>
+ __global__ __launch_bounds__(32 * Warps, 4) void hc_up_batch(
+     const half* lora, const half* packed, const half* branches, half* out,
+     int rows, int hidden, int hidden_offset) {
+-  hc_up_batch_body<PairRows, Warps, Unroll, FuseMix, FullOutput>(
++  hc_up_batch_body<PairRows, Warps, Unroll, FuseMix, FullOutput, HD, LORA>(
+       lora, packed, branches, out, rows, hidden, hidden_offset, blockIdx.x,
+       blockIdx.y);
+ }
+ 
+ template <bool PairRows, int Warps, bool WarpM16, int N = 352,
+-          bool RoundPartials = false, int Unroll = 4>
++          bool RoundPartials = false, int Unroll = 4, int KD = 10240>
+ __device__ __forceinline__ void hc_down_partials_body(
+     const half* __restrict__ x, const half* __restrict__ packed,
+     float* __restrict__ partials, int rows, int block_x, int block_y,
+@@ -136,7 +137,7 @@ __device__ __forceinline__ void hc_down_partials_body(
+   const int output_quad = WarpM16 ? quad % 2 : quad;
+   const int col = output_quad * 8 + r;
+   const int row_base = WarpM16 ? (quad / 2) * 8 : group * 8;
+-  const half* w = packed + static_cast<size_t>(tile) * 10240 * TileN;
++  const half* w = packed + static_cast<size_t>(tile) * KD * TileN;
+   float accum[PairRows ? 2 : 1][8] = {};
+ #pragma unroll Unroll
+   for (int g = 0; g < 32; ++g) {
+@@ -150,7 +151,7 @@ __device__ __forceinline__ void hc_down_partials_body(
+       const int row = row_base + p * 8 + r;
+       uint4 a = make_uint4(0, 0, 0, 0), b = a;
+       if (row < rows) {
+-        const half* input = x + row * 10240 + kg * 16;
++        const half* input = x + static_cast<size_t>(row) * KD + kg * 16;
+         a = *reinterpret_cast<const uint4*>(input);
+         b = *reinterpret_cast<const uint4*>(input + 8);
+       }
+@@ -182,10 +183,10 @@ __device__ __forceinline__ void hc_down_partials_body(
+ }
+ 
+ template <bool PairRows, int Warps, bool WarpM16, int N = 352,
+-          bool RoundPartials = false>
++          bool RoundPartials = false, int KD = 10240>
+ __global__ __launch_bounds__(32 * Warps, 4) void hc_down_partials(
+     const half* x, const half* packed, float* partials, int rows) {
+-  hc_down_partials_body<PairRows, Warps, WarpM16, N, RoundPartials>(
++  hc_down_partials_body<PairRows, Warps, WarpM16, N, RoundPartials, 4, KD>(
+       x, packed, partials, rows, blockIdx.x, blockIdx.y, blockIdx.z);
+ }
+ 
+@@ -214,21 +215,23 @@ __global__ void down_local_packet(const float* partials, half* output, int rank,
+   output[index] = value;
+ }
+ 
++template <int LORA = 320, int STRIDE_N = 352, int SPLITS = 20>
+ __global__ void down_replicated_reduce(const float* partials, half* lora,
+                                        half* injection, int rows) {
++  constexpr int kTotal = LORA + 4;
+   const int index = blockIdx.x * blockDim.x + threadIdx.x;
+-  if (index >= rows * 324) return;
+-  const int row = index / 324, col = index % 324;
++  if (index >= rows * kTotal) return;
++  const int row = index / kTotal, col = index % kTotal;
+   float acc = 0.0f;
+ #pragma unroll
+-  for (int split = 0; split < 20; ++split)
+-    acc = __fadd_rn(acc, partials[(split * rows + row) * 352 + col]);
++  for (int split = 0; split < SPLITS; ++split)
++    acc = __fadd_rn(acc, partials[(split * rows + row) * STRIDE_N + col]);
+   const half value = __float2half_rn(acc);
+-  if (col < 320) {
++  if (col < LORA) {
+     const float x = div_full(__half2float(value), 4.0f);
+-    lora[row * 320 + col] = __float2half_rn(__fmul_rn(x, sigmoid(x)));
++    lora[row * LORA + col] = __float2half_rn(__fmul_rn(x, sigmoid(x)));
+   } else {
+-    injection[row * 4 + col - 320] = value;
++    injection[row * 4 + col - LORA] = value;
+   }
+ }
+ 
+diff --git a/csrc/sm70_turbomind/ops/qsa_device_history_sm70.cu b/csrc/sm70_turbomind/ops/qsa_device_history_sm70.cu
+index 5af464f..55adab4 100644
+--- a/csrc/sm70_turbomind/ops/qsa_device_history_sm70.cu
++++ b/csrc/sm70_turbomind/ops/qsa_device_history_sm70.cu
+@@ -294,7 +294,8 @@ __device__ __forceinline__ uint4 load_kv(const Args& a, int64_t slot, int hot,
+   }
+ }
+ 
+-template <bool FP8, bool HOT, bool HOT_FP8 = false, bool IS_INT8 = false>
++template <bool FP8, bool HOT, bool HOT_FP8 = false, bool IS_INT8 = false,
++          int NH = H>
+ __global__ __launch_bounds__(256) void partial(Args a) {
+   const int row = blockIdx.y, split = blockIdx.x;
+   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+@@ -310,9 +311,9 @@ __global__ __launch_bounds__(256) void partial(Args a) {
+   const int64_t position = a.positions[row];
+   const int length = req >= 0 && req < a.num_requests ? a.lengths[req] : 0;
+   const int head = t / 32, d8 = (t % 32) * 8;
+-  const uint4 qv = head < H ? __ldg(reinterpret_cast<const uint4*>(
+-                                  a.q + row * a.qs0 + head * a.qs1 + d8))
+-                            : make_uint4(0, 0, 0, 0);
++  const uint4 qv = head < NH ? __ldg(reinterpret_cast<const uint4*>(
++                                   a.q + row * a.qs0 + head * a.qs1 + d8))
++                             : make_uint4(0, 0, 0, 0);
+   *reinterpret_cast<uint4*>(&query[head][d8]) = qv;
+   const int nt = warp & 1, kw = warp >> 1;
+   const int r8 = (lane & 3) + ((lane & 16) ? 4 : 0);
+@@ -324,7 +325,7 @@ __global__ __launch_bounds__(256) void partial(Args a) {
+   // dimension t of every head's unnormalized output. With one tile per CTA
+   // this is exactly the single-tile arithmetic.
+   float running_max = __int_as_float(0xff800000), running_sum = 0.f;
+-  float result[H] = {};
++  float result[NH] = {};
+   for (int tile = 0; tile < a.tiles; ++tile) {
+     const int base = (split * a.tiles + tile) * C;
+     if (base >= a.width) break;
+@@ -484,24 +485,24 @@ __global__ __launch_bounds__(256) void partial(Args a) {
+     }
+     __syncthreads();
+     // Thread t owns dimension t of every head: one value load serves all
+-    // six heads. Each output keeps its sequential FP32 FMA chain over k.
++    // NH heads. Each output keeps its sequential FP32 FMA chain over k.
+ #pragma unroll
+-    for (int h = 0; h < H; ++h) result[h] *= alpha[h];
++    for (int h = 0; h < NH; ++h) result[h] *= alpha[h];
+ #pragma unroll 4
+     for (int k = 0; k < C; ++k) {
+       const float value = __half2float(kv[k][t]);
+ #pragma unroll
+-      for (int h = 0; h < H; ++h)
++      for (int h = 0; h < NH; ++h)
+         result[h] = __fmaf_rn(scores[0][h][k], value, result[h]);
+     }
+   }
+-  if (lane == 0 && warp < H) {
+-    a.state[((row * H + warp) * a.splits + split) * 2] = running_max;
+-    a.state[((row * H + warp) * a.splits + split) * 2 + 1] = running_sum;
++  if (lane == 0 && warp < NH) {
++    a.state[((row * NH + warp) * a.splits + split) * 2] = running_max;
++    a.state[((row * NH + warp) * a.splits + split) * 2 + 1] = running_sum;
+   }
+ #pragma unroll
+-  for (int h = 0; h < H; ++h)
+-    a.partial[((row * H + h) * a.splits + split) * D + t] = result[h];
++  for (int h = 0; h < NH; ++h)
++    a.partial[((row * NH + h) * a.splits + split) * D + t] = result[h];
+ }
+ 
+ // One (row, head): combine the split states and partial outputs. Shared
+@@ -745,8 +746,10 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
+ // prefetch V bytes in registers before QK MMA + softmax, and decode with
+ // conflict-free bit arithmetic matching `partial<true, true, true>`
+ // bit-for-bit.
+-template <bool IS_INT8 = false>
+-__global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
++template <bool IS_INT8 = false, int NH = H,
++          int MIN_BLOCKS = (NH > 6 ? 2 : 3)>
++__global__ __launch_bounds__(256, MIN_BLOCKS) void partial_hot_fp8_lite(
++    Args a) {
+   const int row = blockIdx.y, split = blockIdx.x;
+   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+   __shared__ __align__(16) half query[8][PAD];
+@@ -760,9 +763,9 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
+   const int64_t position = a.positions[row];
+   const int length = req >= 0 && req < a.num_requests ? a.lengths[req] : 0;
+   const int head = t / 32, d8 = (t % 32) * 8;
+-  const uint4 qv = head < H ? __ldg(reinterpret_cast<const uint4*>(
+-                                  a.q + row * a.qs0 + head * a.qs1 + d8))
+-                            : make_uint4(0, 0, 0, 0);
++  const uint4 qv = head < NH ? __ldg(reinterpret_cast<const uint4*>(
++                                   a.q + row * a.qs0 + head * a.qs1 + d8))
++                             : make_uint4(0, 0, 0, 0);
+   *reinterpret_cast<uint4*>(&query[head][d8]) = qv;
+   const int nt = warp & 1, kw = warp >> 1;
+   const int r8 = (lane & 3) + ((lane & 16) ? 4 : 0);
+@@ -773,7 +776,7 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
+                               reinterpret_cast<uintptr_t>(a.history)) &
+                              15u) == 0u;
+   float running_max = __int_as_float(0xff800000), running_sum = 0.f;
+-  float result[H] = {};
++  float result[NH] = {};
+   for (int tl = 0; tl < a.tiles; ++tl) {
+     const int base = (split * a.tiles + tl) * C;
+     if (base >= a.width) break;
+@@ -956,7 +959,7 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
+     }
+     __syncthreads();
+ #pragma unroll
+-    for (int h = 0; h < H; ++h) result[h] *= alpha[h];
++    for (int h = 0; h < NH; ++h) result[h] *= alpha[h];
+     if constexpr (IS_INT8) {
+ #pragma unroll 4
+       for (int k = 0; k < C; k += 2) {
+@@ -969,7 +972,7 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
+         const float v0 = __half2float(__float2half_rn(__fmul_rn(d01.x, vs.x)));
+         const float v1 = __half2float(__float2half_rn(__fmul_rn(d01.y, vs.y)));
+ #pragma unroll
+-        for (int h = 0; h < H; ++h) {
++        for (int h = 0; h < NH; ++h) {
+           const float2 sc = *reinterpret_cast<const float2*>(&scores[0][h][k]);
+           result[h] = __fmaf_rn(sc.x, v0, result[h]);
+           result[h] = __fmaf_rn(sc.y, v1, result[h]);
+@@ -989,7 +992,7 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
+         const float v1 =
+             __half2float(__float2half_rn(__fmul_rn(d01.y, vs.y * 256.f)));
+ #pragma unroll
+-        for (int h = 0; h < H; ++h) {
++        for (int h = 0; h < NH; ++h) {
+           const float2 sc = *reinterpret_cast<const float2*>(&scores[0][h][k]);
+           result[h] = __fmaf_rn(sc.x, v0, result[h]);
+           result[h] = __fmaf_rn(sc.y, v1, result[h]);
+@@ -1002,18 +1005,18 @@ __global__ __launch_bounds__(256, 3) void partial_hot_fp8_lite(Args a) {
+         const float value =
+             __half2float(__float2half_rn(__fmul_rn(dec, vscale[k])));
+ #pragma unroll
+-        for (int h = 0; h < H; ++h)
++        for (int h = 0; h < NH; ++h)
+           result[h] = __fmaf_rn(scores[0][h][k], value, result[h]);
+       }
+     }
+   }
+-  if (lane == 0 && warp < H) {
+-    a.state[((row * H + warp) * a.splits + split) * 2] = running_max;
+-    a.state[((row * H + warp) * a.splits + split) * 2 + 1] = running_sum;
++  if (lane == 0 && warp < NH) {
++    a.state[((row * NH + warp) * a.splits + split) * 2] = running_max;
++    a.state[((row * NH + warp) * a.splits + split) * 2 + 1] = running_sum;
+   }
+ #pragma unroll
+-  for (int h = 0; h < H; ++h)
+-    a.partial[((row * H + h) * a.splits + split) * D + t] = result[h];
++  for (int h = 0; h < NH; ++h)
++    a.partial[((row * NH + h) * a.splits + split) * D + t] = result[h];
+ }
+ 
+ // Single-launch H=12 (DCP=2 gathered queries) hot-cache reader: reads each
+@@ -1827,24 +1830,29 @@ void device_qsa_out(
+       state.numel() >= q.size(0) * 12 *
+                            ((indices.size(1) + 64 * tiles - 1) / (64 * tiles)) *
+                            2;
+-  if (!native_h12 && q.dim() == 3 && q.size(1) > 6 && q.size(1) % 6 == 0 &&
+-      !window && !window_out) {
++  const bool native_h8 = q.dim() == 3 && q.size(1) == 8;
++  if (!native_h12 && !native_h8 && q.dim() == 3 && q.size(1) > 6 && !window &&
++      !window_out) {
+     const int64_t total_heads = q.size(1);
+-    for (int64_t h0 = 0; h0 < total_heads; h0 += 6) {
+-      std::optional<torch::Tensor> g_slice;
+-      if (gate) g_slice = gate->narrow(1, h0, 6);
+-      std::optional<torch::Tensor> lse_slice;
+-      if (lse) lse_slice = lse->narrow(1, h0, 6);
+-      device_qsa_out(q.narrow(1, h0, 6), history, scales, indices, table,
+-                     requests, positions, lengths, out.narrow(1, h0, 6),
+-                     g_slice, partial, state, hot, resolved, tiles, prefill,
+-                     whole_rows, hot_scales, window, window_out, window_state,
+-                     page_slots, tags, lse_slice);
++    const int64_t step =
++        (total_heads % 6 == 0) ? 6 : ((total_heads % 8 == 0) ? 8 : 0);
++    if (step > 0 && total_heads > step) {
++      for (int64_t h0 = 0; h0 < total_heads; h0 += step) {
++        std::optional<torch::Tensor> g_slice;
++        if (gate) g_slice = gate->narrow(1, h0, step);
++        std::optional<torch::Tensor> lse_slice;
++        if (lse) lse_slice = lse->narrow(1, h0, step);
++        device_qsa_out(q.narrow(1, h0, step), history, scales, indices, table,
++                       requests, positions, lengths, out.narrow(1, h0, step),
++                       g_slice, partial, state, hot, resolved, tiles, prefill,
++                       whole_rows, hot_scales, window, window_out, window_state,
++                       page_slots, tags, lse_slice, skip_merge);
++      }
++      return;
+     }
+-    return;
+   }
+   const c10::cuda::CUDAGuard guard(q.device());
+-  const int64_t nh = native_h12 ? 12 : 6;
++  const int64_t nh = native_h12 ? 12 : (native_h8 ? 8 : 6);
+   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf && q.dim() == 3 &&
+               q.size(0) > 0 && (whole_rows || q.size(0) <= 64) &&
+               q.size(1) == nh && q.size(2) == 256 && q.stride(2) == 1);
+@@ -1953,9 +1961,9 @@ void device_qsa_out(
+         !whole_rows && window_out->scalar_type() == at::kFloat &&
+             window_state->scalar_type() == at::kFloat &&
+             window_out->is_contiguous() && window_state->is_contiguous() &&
+-            window_out->numel() == q.size(0) * 6 * 256 &&
+-            window_state->numel() == q.size(0) * 6 * 2,
+-        "QSA window merge needs FP32 [M, 6, 256] rows and [M, 6, 2] state");
++            window_out->numel() == q.size(0) * nh * 256 &&
++            window_state->numel() == q.size(0) * nh * 2,
++        "QSA window merge needs FP32 [M, nh, 256] rows and [M, nh, 2] state");
+   }
+   a.wout = window_out ? window_out->data_ptr<float>() : nullptr;
+   a.wstate = window_state ? window_state->data_ptr<float>() : nullptr;
+@@ -1963,9 +1971,9 @@ void device_qsa_out(
+       !window ||
+           (whole_rows && partial.scalar_type() == at::kFloat &&
+            state.scalar_type() == at::kFloat && partial.is_contiguous() &&
+-           state.is_contiguous() && partial.numel() >= q.size(0) * 6 * 256 &&
+-           state.numel() >= q.size(0) * 6 * 2),
+-      "QSA window rows need FP32 [M, 6, 256] partial and [M, 6, 2] state");
++           state.is_contiguous() && partial.numel() >= q.size(0) * nh * 256 &&
++           state.numel() >= q.size(0) * nh * 2),
++      "QSA window rows need FP32 [M, nh, 256] partial and [M, nh, 2] state");
+   a.M = q.size(0);
+   a.blocks = history.size(0);
+   a.page = history.size(2);
+@@ -1996,35 +2004,54 @@ void device_qsa_out(
+     // One CTA per row, no workspace.
+     // whole_rows: CTAs per SM (2 or 3), +10 for tensor-core PV.
+     TORCH_CHECK(byte_quant && !hot);
+-    auto launch_rows = [&](auto int8_tag) {
++    auto launch_rows = [&](auto int8_tag, auto nh_tag) {
+       constexpr bool kInt8 = decltype(int8_tag)::value;
++      constexpr int kNH = decltype(nh_tag)::value;
+       switch (whole_rows) {
+         case 2:
+-          device_qsa::rows_fp8<2, false, kInt8><<<a.M, 256, 0, stream>>>(a);
++          device_qsa::rows_fp8<2, false, kInt8, false, kNH>
++              <<<a.M, 256, 0, stream>>>(a);
+           break;
+         case 3:
+-          device_qsa::rows_fp8<3, false, kInt8><<<a.M, 256, 0, stream>>>(a);
++          device_qsa::rows_fp8<3, false, kInt8, false, kNH>
++              <<<a.M, 256, 0, stream>>>(a);
+           break;
+         case 12:
+-          device_qsa::rows_fp8<2, true, kInt8><<<a.M, 256, 0, stream>>>(a);
++          device_qsa::rows_fp8<2, true, kInt8, false, kNH>
++              <<<a.M, 256, 0, stream>>>(a);
+           break;
+         case 13:
+-          device_qsa::rows_fp8<3, true, kInt8><<<a.M, 256, 0, stream>>>(a);
++          device_qsa::rows_fp8<3, true, kInt8, false, kNH>
++              <<<a.M, 256, 0, stream>>>(a);
+           break;
+         default:
+           TORCH_CHECK(false, "invalid whole_rows ", whole_rows);
+       }
+     };
+-    if (is_int8) {
+-      launch_rows(std::true_type{});
++    if (native_h8) {
++      if (is_int8) {
++        launch_rows(std::true_type{}, std::integral_constant<int, 8>{});
++      } else {
++        launch_rows(std::false_type{}, std::integral_constant<int, 8>{});
++      }
++    } else if (is_int8) {
++      launch_rows(std::true_type{}, std::integral_constant<int, 6>{});
+     } else {
+-      launch_rows(std::false_type{});
++      launch_rows(std::false_type{}, std::integral_constant<int, 6>{});
+     }
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+     return;
+   }
+   if (prefill && byte_quant && !hot && a.tiles == 1) {
+-    if (is_int8) {
++    if (native_h8) {
++      if (is_int8) {
++        device_qsa::partial_fp8_lite<true, false, 8>
++            <<<grid, 256, 0, stream>>>(a);
++      } else {
++        device_qsa::partial_fp8_lite<false, false, 8>
++            <<<grid, 256, 0, stream>>>(a);
++      }
++    } else if (is_int8) {
+       device_qsa::partial_fp8_lite<true><<<grid, 256, 0, stream>>>(a);
+     } else {
+       device_qsa::partial_fp8_lite<false><<<grid, 256, 0, stream>>>(a);
+@@ -2058,7 +2085,28 @@ void device_qsa_out(
+       C10_CUDA_KERNEL_LAUNCH_CHECK();
+       return;
+     }
+-    if (is_int8) {
++    if (native_h8) {
++      if (is_int8) {
++        static int configured_int8_h8_dev = -1;
++        if (configured_int8_h8_dev != cur_dev) {
++          cudaFuncSetAttribute(device_qsa::partial_hot_fp8_lite<true, 8>,
++                               cudaFuncAttributePreferredSharedMemoryCarveout,
++                               100);
++          configured_int8_h8_dev = cur_dev;
++        }
++        device_qsa::partial_hot_fp8_lite<true, 8><<<grid, 256, 0, stream>>>(a);
++      } else {
++        static int configured_h8_dev = -1;
++        if (configured_h8_dev != cur_dev) {
++          cudaFuncSetAttribute(device_qsa::partial_hot_fp8_lite<false, 8>,
++                               cudaFuncAttributePreferredSharedMemoryCarveout,
++                               100);
++          configured_h8_dev = cur_dev;
++        }
++        device_qsa::partial_hot_fp8_lite<false, 8>
++            <<<grid, 256, 0, stream>>>(a);
++      }
++    } else if (is_int8) {
+       static int configured_int8_dev = -1;
+       if (configured_int8_dev != cur_dev) {
+         cudaFuncSetAttribute(device_qsa::partial_hot_fp8_lite<true>,
+@@ -2078,14 +2126,30 @@ void device_qsa_out(
+       device_qsa::partial_hot_fp8_lite<false><<<grid, 256, 0, stream>>>(a);
+     }
+   } else if (byte_quant && hot) {
+-    if (is_int8) {
++    if (native_h8) {
++      if (is_int8) {
++        device_qsa::partial<true, true, false, true, 8>
++            <<<grid, 256, 0, stream>>>(a);
++      } else {
++        device_qsa::partial<true, true, false, false, 8>
++            <<<grid, 256, 0, stream>>>(a);
++      }
++    } else if (is_int8) {
+       device_qsa::partial<true, true, false, true><<<grid, 256, 0, stream>>>(a);
+     } else {
+       device_qsa::partial<true, true, false, false>
+           <<<grid, 256, 0, stream>>>(a);
+     }
+   } else if (byte_quant) {
+-    if (is_int8) {
++    if (native_h8) {
++      if (is_int8) {
++        device_qsa::partial<true, false, false, true, 8>
++            <<<grid, 256, 0, stream>>>(a);
++      } else {
++        device_qsa::partial<true, false, false, false, 8>
++            <<<grid, 256, 0, stream>>>(a);
++      }
++    } else if (is_int8) {
+       device_qsa::partial<true, false, false, true>
+           <<<grid, 256, 0, stream>>>(a);
+     } else {
+@@ -2093,11 +2157,27 @@ void device_qsa_out(
+           <<<grid, 256, 0, stream>>>(a);
+     }
+   } else if (hot) {
+-    device_qsa::partial<false, true><<<grid, 256, 0, stream>>>(a);
++    if (native_h8) {
++      device_qsa::partial<false, true, false, false, 8>
++          <<<grid, 256, 0, stream>>>(a);
++    } else {
++      device_qsa::partial<false, true><<<grid, 256, 0, stream>>>(a);
++    }
+   } else {
+-    device_qsa::partial<false, false><<<grid, 256, 0, stream>>>(a);
++    if (native_h8) {
++      device_qsa::partial<false, false, false, false, 8>
++          <<<grid, 256, 0, stream>>>(a);
++    } else {
++      device_qsa::partial<false, false><<<grid, 256, 0, stream>>>(a);
++    }
++  }
++  if (!skip_merge) {
++    if (native_h8) {
++      device_qsa::merge_n<8><<<a.M * 8, 256, 0, stream>>>(a);
++    } else {
++      device_qsa::merge_n<6><<<a.M * 6, 256, 0, stream>>>(a);
++    }
+   }
+-  device_qsa::merge_n<6><<<a.M * 6, 256, 0, stream>>>(a);
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ // Copy a contiguous run of authoritative host pages with the copy engine.
+diff --git a/csrc/sm70_turbomind/ops/qwen38_gdn_input_batch_sm70.cu b/csrc/sm70_turbomind/ops/qwen38_gdn_input_batch_sm70.cu
+index 22e89fd..2412c31 100644
+--- a/csrc/sm70_turbomind/ops/qwen38_gdn_input_batch_sm70.cu
++++ b/csrc/sm70_turbomind/ops/qwen38_gdn_input_batch_sm70.cu
+@@ -92,12 +92,14 @@ __global__ __launch_bounds__(64, 8) void gdn_input_batch_kernel(
+     const int ba_tile = global_warp - QKVZ_TILES;
+     const int split = quad;
+     const int col = ba_tile * 8 + r;
++    const int local_col = (ba_tile & 3) * 8 + r;
++    const half* bw_tile = bw + static_cast<size_t>(ba_tile >> 2) * K * 32;
+ #pragma unroll 8
+     for (int g = split * kQuadGroups; g < (split + 1) * kQuadGroups; ++g) {
+       uint4 lo, hi;
+       if constexpr (Packed) {
+-        lo = *reinterpret_cast<const uint4*>(bw + (g * 64 + col) * 8);
+-        hi = *reinterpret_cast<const uint4*>(bw + (g * 64 + 32 + col) * 8);
++        lo = *reinterpret_cast<const uint4*>(bw_tile + (g * 64 + local_col) * 8);
++        hi = *reinterpret_cast<const uint4*>(bw_tile + (g * 64 + 32 + local_col) * 8);
+       } else {
+         lo = *reinterpret_cast<const uint4*>(bw + col * K + g * 16);
+         hi = *reinterpret_cast<const uint4*>(bw + col * K + g * 16 + 8);
+@@ -531,8 +533,8 @@ __global__ __launch_bounds__(256, 4) void shared_up_fused_silu_kernel(
+   }
+ }
+ 
+-__device__ unsigned g_shared_up_80cta_done[5];
+-__device__ float g_shared_up_80cta_buf[8 * 8 * 320];
++__device__ unsigned g_shared_up_80cta_done[16];
++__device__ float g_shared_up_80cta_buf[8 * 8 * 1024];
+ 
+ // Coalesced shared_up + fused SiLU*up for M <= 8 ((2*HALF_TILES)*8 CTAs).
+ template <typename Partial, int K = 2560, int HALF_TILES = 5>
+@@ -1484,12 +1486,15 @@ __global__ __launch_bounds__(128, 4) void shared_down_gated_m1_kernel(
+ }
+ 
+ // Specialized 4-warp (128-thread) shared down+gate kernel for H=2048,
+-// K_DOWN=128, tiled over 8-row blocks via blockIdx.y: (64, ceil(m/8)) CTAs.
+-template <bool AddZeroF32 = false>
++// K_DOWN = 128 * K_CHUNKS (128/256/512 for TP4/TP2/TP1), tiled over 8-row
++// blocks via blockIdx.y: (64, ceil(m/8)) CTAs. Keeps 128-half SMEM chunking
++// so SM occupancy remains 6 CTAs/SM across all K_DOWN values.
++template <bool AddZeroF32 = false, int K_CHUNKS = 1>
+ __global__ __launch_bounds__(128, 6) void shared_down_gated_k128_m8_kernel(
+     const half* __restrict__ hidden_x, const half* __restrict__ act_out,
+     const half* __restrict__ down_w, const half* __restrict__ gate_w,
+     half* __restrict__ out, float* __restrict__ routed_f32, int m) {
++  constexpr int kDownK = 128 * K_CHUNKS;
+   const int tid = threadIdx.x;
+   const int warp = tid >> 5, lane = tid & 31;
+   const int col_base = blockIdx.x * 32;
+@@ -1522,33 +1527,38 @@ __global__ __launch_bounds__(128, 6) void shared_down_gated_k128_m8_kernel(
+     }
+   }
+ 
+-  for (int idx = tid * 8; idx < gm * 128; idx += 128 * 8) {
+-    const int rr = idx / 128, kk = idx % 128;
+-    *reinterpret_cast<uint4*>(&act_s[rr][kk]) =
+-        __ldg(reinterpret_cast<const uint4*>(
+-            act_out + static_cast<size_t>(row_base + rr) * 128 + kk));
+-  }
+-  __syncthreads();
+-
+   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+   const int quad = (lane >> 2) & 3;
+   const int col = col_base + quad * 8 + r;
+-  const half* wrow = down_w + static_cast<size_t>(col) * 128;
++  const half* wrow_base = down_w + static_cast<size_t>(col) * kDownK;
+   float acc[8] = {};
+ #pragma unroll
+-  for (int s = 0; s < 2; ++s) {
+-    const int g = warp * 2 + s;
+-    const uint4 lo = __ldg(reinterpret_cast<const uint4*>(wrow + g * 16));
+-    const uint4 hi = __ldg(reinterpret_cast<const uint4*>(wrow + g * 16 + 8));
+-    uint4 a = make_uint4(0, 0, 0, 0), b = a;
+-    if (r < gm) {
+-      a = *reinterpret_cast<const uint4*>(&act_s[r][g * 16]);
+-      b = *reinterpret_cast<const uint4*>(&act_s[r][g * 16 + 8]);
++  for (int kc = 0; kc < K_CHUNKS; ++kc) {
++    if (kc > 0) __syncthreads();
++    for (int idx = tid * 8; idx < gm * 128; idx += 128 * 8) {
++      const int rr = idx / 128, kk = idx % 128;
++      *reinterpret_cast<uint4*>(&act_s[rr][kk]) =
++          __ldg(reinterpret_cast<const uint4*>(
++              act_out + static_cast<size_t>(row_base + rr) * kDownK +
++              kc * 128 + kk));
++    }
++    __syncthreads();
++    const half* wrow = wrow_base + kc * 128;
++#pragma unroll
++    for (int s = 0; s < 2; ++s) {
++      const int g = warp * 2 + s;
++      const uint4 lo = __ldg(reinterpret_cast<const uint4*>(wrow + g * 16));
++      const uint4 hi = __ldg(reinterpret_cast<const uint4*>(wrow + g * 16 + 8));
++      uint4 a = make_uint4(0, 0, 0, 0), b = a;
++      if (r < gm) {
++        a = *reinterpret_cast<const uint4*>(&act_s[r][g * 16]);
++        b = *reinterpret_cast<const uint4*>(&act_s[r][g * 16 + 8]);
++      }
++      GDN_MMA(acc, a.x, a.y, lo.x, lo.y);
++      GDN_MMA(acc, a.z, a.w, lo.z, lo.w);
++      GDN_MMA(acc, b.x, b.y, hi.x, hi.y);
++      GDN_MMA(acc, b.z, b.w, hi.z, hi.w);
+     }
+-    GDN_MMA(acc, a.x, a.y, lo.x, lo.y);
+-    GDN_MMA(acc, a.z, a.w, lo.z, lo.w);
+-    GDN_MMA(acc, b.x, b.y, hi.x, hi.y);
+-    GDN_MMA(acc, b.z, b.w, hi.z, hi.w);
+   }
+   if (warp > 0) {
+ #pragma unroll
+@@ -1865,15 +1875,17 @@ __global__ __launch_bounds__(
+         }
+       }
+     }
+-  } else if (warp < BA_TILES) {
+-    const int ba_tile = warp;
++  } else {
++    const int ba_tile = (blockIdx.x - QKVZ_TILES) * KWarps + warp;
++    if (ba_tile >= BA_TILES) return;
+     const int split = quad;
+-    const int col = ba_tile * 8 + r;
++    const int local_col = (ba_tile & 3) * 8 + r;
++    const half* bw_tile = bw + static_cast<size_t>(ba_tile >> 2) * K * 32;
+ #pragma unroll 8
+     for (int g = split * kQuadGroups; g < (split + 1) * kQuadGroups; ++g) {
+-      const uint4 lo = *reinterpret_cast<const uint4*>(bw + (g * 64 + col) * 8);
++      const uint4 lo = *reinterpret_cast<const uint4*>(bw_tile + (g * 64 + local_col) * 8);
+       const uint4 hi =
+-          *reinterpret_cast<const uint4*>(bw + (g * 64 + 32 + col) * 8);
++          *reinterpret_cast<const uint4*>(bw_tile + (g * 64 + 32 + local_col) * 8);
+ #pragma unroll
+       for (int p = 0; p < Groups; ++p) {
+         const int row = row_offset + p * 8 + r;
+@@ -2041,7 +2053,7 @@ __launch_bounds__(KSplit * 32, MinBlocks) void dense_batch_out_smem_m8_kernel(
+   const int kt0 = warp * kTiles;
+   uint4 u0 = __ldcs(reinterpret_cast<const uint4*>(w0_ptr + kt0 * 64));
+   uint4 u1 = __ldcs(reinterpret_cast<const uint4*>(w1_ptr + kt0 * 64));
+-#pragma unroll
++#pragma unroll 4
+   for (int i = 0; i < kTiles; ++i) {
+     const int k0 = (kt0 + i) * 64;
+     *reinterpret_cast<uint4*>(&sm.w[warp][load_r][load_c]) = u0;
+@@ -2571,7 +2583,8 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
+   const bool router_2560 = n == 512 && k == 2560;
+   const bool router_2048 = n == 256 && k == 2048;
+   const bool out_2560 = n == 2560 && k == 1536;
+-  const bool out_2048 = n == 2048 && k == 1024;
++  const bool out_2048 =
++      n == 2048 && (k == 1024 || k == 2048 || k == 4096);
+   TORCH_CHECK(router_2560 || router_2048 || out_2560 || out_2048,
+               "Qwen3.8 dense batch supports only router/output projections");
+   const auto* input = reinterpret_cast<const half*>(x.data_ptr());
+@@ -2606,27 +2619,38 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
+     else
+       launch_out(std::integral_constant<int, 4>{}, 2);
+   } else {
+-    // Weight [2048, 1024] (4 MiB): read once per CTA across all M groups
+-    // (100% coalesced 128B cache-line loads into smem -> near 5.4 us HBM
+-    // floor).
+-    if (m <= 8)
+-      dense_batch_out_smem_m8_kernel<4, 6, 2048, 1024, 1>
+-          <<<256, 128, 0, stream>>>(input, w, out, m);
+-    else if (m <= 16)
+-      dense_batch_out_smem_m8_kernel<4, 6, 2048, 1024, 2>
+-          <<<256, 128, 0, stream>>>(input, w, out, m);
+-    else if (m <= 24)
+-      dense_batch_out_smem_m8_kernel<4, 5, 2048, 1024, 3>
+-          <<<256, 128, 0, stream>>>(input, w, out, m);
+-    else if (m <= 32)
+-      dense_batch_out_smem_m8_kernel<4, 4, 2048, 1024, 4>
+-          <<<256, 128, 0, stream>>>(input, w, out, m);
+-    else if (m <= 40)
+-      dense_batch_out_smem_m8_kernel<4, 4, 2048, 1024, 5>
+-          <<<256, 128, 0, stream>>>(input, w, out, m);
++    // Weight [2048, K] for K in {1024, 2048, 4096} (TP4/TP2/TP1 out_proj &
++    // o_proj): read once per CTA across all M groups (100% coalesced 128B
++    // cache-line loads into smem).
++    auto launch_out_2048 = [&](auto k_tag) {
++      constexpr int KD = decltype(k_tag)::value;
++      constexpr int kMin816 = (KD == 4096) ? 4 : 6;
++      constexpr int kMin24 = (KD == 4096) ? 4 : 5;
++      if (m <= 8)
++        dense_batch_out_smem_m8_kernel<4, kMin816, 2048, KD, 1>
++            <<<256, 128, 0, stream>>>(input, w, out, m);
++      else if (m <= 16)
++        dense_batch_out_smem_m8_kernel<4, kMin816, 2048, KD, 2>
++            <<<256, 128, 0, stream>>>(input, w, out, m);
++      else if (m <= 24)
++        dense_batch_out_smem_m8_kernel<4, kMin24, 2048, KD, 3>
++            <<<256, 128, 0, stream>>>(input, w, out, m);
++      else if (m <= 32)
++        dense_batch_out_smem_m8_kernel<4, 4, 2048, KD, 4>
++            <<<256, 128, 0, stream>>>(input, w, out, m);
++      else if (m <= 40)
++        dense_batch_out_smem_m8_kernel<4, 4, 2048, KD, 5>
++            <<<256, 128, 0, stream>>>(input, w, out, m);
++      else
++        dense_batch_out_smem_m8_kernel<4, 4, 2048, KD, 4>
++            <<<dim3(256, 2), 128, 0, stream>>>(input, w, out, m);
++    };
++    if (k == 1024)
++      launch_out_2048(std::integral_constant<int, 1024>{});
++    else if (k == 2048)
++      launch_out_2048(std::integral_constant<int, 2048>{});
+     else
+-      dense_batch_out_smem_m8_kernel<4, 4, 2048, 1024, 4>
+-          <<<dim3(256, 2), 128, 0, stream>>>(input, w, out, m);
++      launch_out_2048(std::integral_constant<int, 4096>{});
+   }
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+@@ -2636,8 +2660,8 @@ void gdn_input_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
+                      torch::Tensor bw) {
+   const int k = x.size(1);
+   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (k == 2560 || k == 2048) &&
+-                  x.size(0) >= 2 && x.size(0) <= 64,
+-              "Qwen3.8/4 batched GDN requires CUDA [2..64, 2048|2560] input");
++                  x.size(0) <= 64 && ((k == 2048 && x.size(0) >= 1) || x.size(0) >= 2),
++              "Qwen3.8/4 batched GDN requires CUDA [2..64, 2560] or [1..64, 2048]");
+   const c10::cuda::CUDAGuard guard(x.device());
+   const auto* properties = at::cuda::getCurrentDeviceProperties();
+   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
+@@ -2694,47 +2718,110 @@ void gdn_input_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
+     else
+       dispatch_m(std::false_type{});
+   } else {
+-    const bool packed = qw.sizes() == at::IntArrayRef({96, 128, 2, 32, 8}) &&
+-                        bw.sizes() == at::IntArrayRef({1, 128, 2, 32, 8});
+-    const bool row_major = qw.sizes() == at::IntArrayRef({3072, 2048}) &&
+-                           bw.sizes() == at::IntArrayRef({16, 2048});
+-    TORCH_CHECK(packed || row_major, "Invalid Qwen4 GDN weight geometry");
+-    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 2048}) &&
+-                    z.sizes() == at::IntArrayRef({m, 1024}) &&
+-                    b.sizes() == at::IntArrayRef({m, 8}) &&
+-                    a.sizes() == at::IntArrayRef({m, 8}),
+-                "Invalid Qwen4 GDN output geometry");
+-    auto launch = [&](auto packed_tag, auto groups_tag, int row_blocks) {
+-      constexpr bool P = decltype(packed_tag)::value;
+-      constexpr int G = decltype(groups_tag)::value;
+-      gdn_input_batch_kernel<P, G, 2048, 96, 2048, 1024, 2, 8>
+-          <<<dim3(49, row_blocks), 64, 0, stream>>>(
+-              reinterpret_cast<const half*>(x.data_ptr()),
+-              reinterpret_cast<const half*>(qw.data_ptr()),
+-              reinterpret_cast<const half*>(bw.data_ptr()),
+-              reinterpret_cast<half*>(qkv.data_ptr()),
+-              reinterpret_cast<half*>(z.data_ptr()),
+-              reinterpret_cast<half*>(b.data_ptr()),
+-              reinterpret_cast<half*>(a.data_ptr()), m);
+-    };
+-    auto dispatch_m = [&](auto packed_tag) {
+-      if (m <= 8)
+-        launch(packed_tag, std::integral_constant<int, 1>{}, 1);
+-      else if (m <= 16)
+-        launch(packed_tag, std::integral_constant<int, 2>{}, 1);
+-      else if (m <= 24)
+-        launch(packed_tag, std::integral_constant<int, 3>{}, 1);
+-      else if (m <= 32)
+-        launch(packed_tag, std::integral_constant<int, 4>{}, 1);
+-      else if (m <= 40)
+-        launch(packed_tag, std::integral_constant<int, 5>{}, 1);
+-      else
+-        launch(packed_tag, std::integral_constant<int, 4>{}, 2);
+-    };
+-    if (packed)
+-      dispatch_m(std::true_type{});
+-    else
+-      dispatch_m(std::false_type{});
++    const int64_t qkv_n = qkv.size(1);
++    if (qkv_n == 2048) {
++      const bool packed = qw.sizes() == at::IntArrayRef({96, 128, 2, 32, 8}) &&
++                          bw.sizes() == at::IntArrayRef({1, 128, 2, 32, 8});
++      const bool row_major = qw.sizes() == at::IntArrayRef({3072, 2048}) &&
++                             bw.sizes() == at::IntArrayRef({16, 2048});
++      TORCH_CHECK(packed || row_major, "Invalid Qwen4 TP4 GDN weight geometry");
++      TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 2048}) &&
++                      z.sizes() == at::IntArrayRef({m, 1024}) &&
++                      b.sizes() == at::IntArrayRef({m, 8}) &&
++                      a.sizes() == at::IntArrayRef({m, 8}),
++                  "Invalid Qwen4 TP4 GDN output geometry");
++      auto launch = [&](auto packed_tag, auto groups_tag, int row_blocks) {
++        constexpr bool P = decltype(packed_tag)::value;
++        constexpr int G = decltype(groups_tag)::value;
++        gdn_input_batch_kernel<P, G, 2048, 96, 2048, 1024, 2, 8>
++            <<<dim3(49, row_blocks), 64, 0, stream>>>(
++                reinterpret_cast<const half*>(x.data_ptr()),
++                reinterpret_cast<const half*>(qw.data_ptr()),
++                reinterpret_cast<const half*>(bw.data_ptr()),
++                reinterpret_cast<half*>(qkv.data_ptr()),
++                reinterpret_cast<half*>(z.data_ptr()),
++                reinterpret_cast<half*>(b.data_ptr()),
++                reinterpret_cast<half*>(a.data_ptr()), m);
++      };
++      auto dispatch_m = [&](auto packed_tag) {
++        if (m <= 8) launch(packed_tag, std::integral_constant<int, 1>{}, 1);
++        else if (m <= 16) launch(packed_tag, std::integral_constant<int, 2>{}, 1);
++        else if (m <= 24) launch(packed_tag, std::integral_constant<int, 3>{}, 1);
++        else if (m <= 32) launch(packed_tag, std::integral_constant<int, 4>{}, 1);
++        else if (m <= 40) launch(packed_tag, std::integral_constant<int, 5>{}, 1);
++        else launch(packed_tag, std::integral_constant<int, 4>{}, 2);
++      };
++      if (packed) dispatch_m(std::true_type{});
++      else dispatch_m(std::false_type{});
++    } else if (qkv_n == 4096) {
++      const bool packed = qw.sizes() == at::IntArrayRef({192, 128, 2, 32, 8}) &&
++                          bw.sizes() == at::IntArrayRef({1, 128, 2, 32, 8});
++      const bool row_major = qw.sizes() == at::IntArrayRef({6144, 2048}) &&
++                             bw.sizes() == at::IntArrayRef({32, 2048});
++      TORCH_CHECK(packed || row_major, "Invalid Qwen4 TP2 GDN weight geometry");
++      TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 4096}) &&
++                      z.sizes() == at::IntArrayRef({m, 2048}) &&
++                      b.sizes() == at::IntArrayRef({m, 16}) &&
++                      a.sizes() == at::IntArrayRef({m, 16}),
++                  "Invalid Qwen4 TP2 GDN output geometry");
++      auto launch = [&](auto packed_tag, auto groups_tag, int row_blocks) {
++        constexpr bool P = decltype(packed_tag)::value;
++        constexpr int G = decltype(groups_tag)::value;
++        gdn_input_batch_kernel<P, G, 2048, 192, 4096, 2048, 4, 16>
++            <<<dim3(98, row_blocks), 64, 0, stream>>>(
++                reinterpret_cast<const half*>(x.data_ptr()),
++                reinterpret_cast<const half*>(qw.data_ptr()),
++                reinterpret_cast<const half*>(bw.data_ptr()),
++                reinterpret_cast<half*>(qkv.data_ptr()),
++                reinterpret_cast<half*>(z.data_ptr()),
++                reinterpret_cast<half*>(b.data_ptr()),
++                reinterpret_cast<half*>(a.data_ptr()), m);
++      };
++      auto dispatch_m = [&](auto packed_tag) {
++        if (m <= 8) launch(packed_tag, std::integral_constant<int, 1>{}, 1);
++        else if (m <= 16) launch(packed_tag, std::integral_constant<int, 2>{}, 1);
++        else if (m <= 24) launch(packed_tag, std::integral_constant<int, 3>{}, 1);
++        else if (m <= 32) launch(packed_tag, std::integral_constant<int, 4>{}, 1);
++        else if (m <= 40) launch(packed_tag, std::integral_constant<int, 5>{}, 1);
++        else launch(packed_tag, std::integral_constant<int, 4>{}, 2);
++      };
++      if (packed) dispatch_m(std::true_type{});
++      else dispatch_m(std::false_type{});
++    } else {
++      const bool packed = qw.sizes() == at::IntArrayRef({384, 128, 2, 32, 8}) &&
++                          bw.sizes() == at::IntArrayRef({2, 128, 2, 32, 8});
++      const bool row_major = qw.sizes() == at::IntArrayRef({12288, 2048}) &&
++                             bw.sizes() == at::IntArrayRef({64, 2048});
++      TORCH_CHECK(packed || row_major, "Invalid Qwen4 TP1 GDN weight geometry");
++      TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 8192}) &&
++                      z.sizes() == at::IntArrayRef({m, 4096}) &&
++                      b.sizes() == at::IntArrayRef({m, 32}) &&
++                      a.sizes() == at::IntArrayRef({m, 32}),
++                  "Invalid Qwen4 TP1 GDN output geometry");
++      auto launch = [&](auto packed_tag, auto groups_tag, int row_blocks) {
++        constexpr bool P = decltype(packed_tag)::value;
++        constexpr int G = decltype(groups_tag)::value;
++        gdn_input_batch_kernel<P, G, 2048, 384, 8192, 4096, 8, 32>
++            <<<dim3(196, row_blocks), 64, 0, stream>>>(
++                reinterpret_cast<const half*>(x.data_ptr()),
++                reinterpret_cast<const half*>(qw.data_ptr()),
++                reinterpret_cast<const half*>(bw.data_ptr()),
++                reinterpret_cast<half*>(qkv.data_ptr()),
++                reinterpret_cast<half*>(z.data_ptr()),
++                reinterpret_cast<half*>(b.data_ptr()),
++                reinterpret_cast<half*>(a.data_ptr()), m);
++      };
++      auto dispatch_m = [&](auto packed_tag) {
++        if (m <= 8) launch(packed_tag, std::integral_constant<int, 1>{}, 1);
++        else if (m <= 16) launch(packed_tag, std::integral_constant<int, 2>{}, 1);
++        else if (m <= 24) launch(packed_tag, std::integral_constant<int, 3>{}, 1);
++        else if (m <= 32) launch(packed_tag, std::integral_constant<int, 4>{}, 1);
++        else if (m <= 40) launch(packed_tag, std::integral_constant<int, 5>{}, 1);
++        else launch(packed_tag, std::integral_constant<int, 4>{}, 2);
++      };
++      if (packed) dispatch_m(std::true_type{});
++      else dispatch_m(std::false_type{});
++    }
+   }
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+@@ -2742,9 +2829,9 @@ void gdn_input_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
+ void qsa_input_batch(torch::Tensor qkv, torch::Tensor idx_qk, torch::Tensor x,
+                      torch::Tensor qw, torch::Tensor iw) {
+   const int k = x.size(1);
+-  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (k == 2560 || k == 2048) &&
+-                  x.size(0) >= 2 && x.size(0) <= 64,
+-              "Qwen3.8/4 batched QSA requires CUDA [2..64, 2048|2560] input");
++  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (k == 2048 || k == 2560) &&
++                  x.size(0) <= 64 && ((k == 2048 && x.size(0) >= 1) || x.size(0) >= 2),
++              "Qwen3.8/4 batched QSA requires CUDA [2..64, 2560] or [1..64, 2048]");
+   const c10::cuda::CUDAGuard guard(x.device());
+   const auto* properties = at::cuda::getCurrentDeviceProperties();
+   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
+@@ -2797,43 +2884,46 @@ void qsa_input_batch(torch::Tensor qkv, torch::Tensor idx_qk, torch::Tensor x,
+     else
+       dispatch_m(std::false_type{});
+   } else {
+-    const bool packed = qw.sizes() == at::IntArrayRef({80, 128, 2, 32, 8}) &&
+-                        iw.sizes() == at::IntArrayRef({20, 128, 2, 32, 8});
+-    const bool row_major = qw.sizes() == at::IntArrayRef({2560, 2048}) &&
+-                           iw.sizes() == at::IntArrayRef({640, 2048});
+-    TORCH_CHECK(packed || row_major, "Invalid Qwen4 QSA weight geometry");
+-    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 2560}) &&
+-                    idx_qk.sizes() == at::IntArrayRef({m, 640}),
+-                "Invalid Qwen4 QSA output geometry");
+-    auto launch = [&](auto packed_tag, auto groups_tag, int row_blocks) {
+-      constexpr bool P = decltype(packed_tag)::value;
+-      constexpr int G = decltype(groups_tag)::value;
+-      qsa_input_batch_kernel<P, G, 2048, 80, 20>
+-          <<<dim3(50, row_blocks), 64, 0, stream>>>(
+-              reinterpret_cast<const half*>(x.data_ptr()),
+-              reinterpret_cast<const half*>(qw.data_ptr()),
+-              reinterpret_cast<const half*>(iw.data_ptr()),
+-              reinterpret_cast<half*>(qkv.data_ptr()),
+-              reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+-    };
+-    auto dispatch_m = [&](auto packed_tag) {
+-      if (m <= 8)
+-        launch(packed_tag, std::integral_constant<int, 1>{}, 1);
+-      else if (m <= 16)
+-        launch(packed_tag, std::integral_constant<int, 2>{}, 1);
+-      else if (m <= 24)
+-        launch(packed_tag, std::integral_constant<int, 3>{}, 1);
+-      else if (m <= 32)
+-        launch(packed_tag, std::integral_constant<int, 4>{}, 1);
+-      else if (m <= 40)
+-        launch(packed_tag, std::integral_constant<int, 5>{}, 1);
+-      else
+-        launch(packed_tag, std::integral_constant<int, 4>{}, 2);
++    const int64_t qkv_n = qkv.size(1);
++    auto dispatch_qsa = [&](auto qkv_tiles_tag, int grid_x, int expected_n) {
++      constexpr int QT = decltype(qkv_tiles_tag)::value;
++      const bool packed = qw.sizes() == at::IntArrayRef({QT, 128, 2, 32, 8}) &&
++                          iw.sizes() == at::IntArrayRef({20, 128, 2, 32, 8});
++      const bool row_major =
++          qw.sizes() == at::IntArrayRef({expected_n, 2048}) &&
++          iw.sizes() == at::IntArrayRef({640, 2048});
++      TORCH_CHECK(packed || row_major, "Invalid Qwen4 QSA weight geometry");
++      TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, expected_n}) &&
++                      idx_qk.sizes() == at::IntArrayRef({m, 640}),
++                  "Invalid Qwen4 QSA output geometry");
++      auto launch = [&](auto packed_tag, auto groups_tag, int row_blocks) {
++        constexpr bool P = decltype(packed_tag)::value;
++        constexpr int G = decltype(groups_tag)::value;
++        qsa_input_batch_kernel<P, G, 2048, QT, 20>
++            <<<dim3(grid_x, row_blocks), 64, 0, stream>>>(
++                reinterpret_cast<const half*>(x.data_ptr()),
++                reinterpret_cast<const half*>(qw.data_ptr()),
++                reinterpret_cast<const half*>(iw.data_ptr()),
++                reinterpret_cast<half*>(qkv.data_ptr()),
++                reinterpret_cast<half*>(idx_qk.data_ptr()), m);
++      };
++      auto dispatch_m = [&](auto packed_tag) {
++        if (m <= 8) launch(packed_tag, std::integral_constant<int, 1>{}, 1);
++        else if (m <= 16) launch(packed_tag, std::integral_constant<int, 2>{}, 1);
++        else if (m <= 24) launch(packed_tag, std::integral_constant<int, 3>{}, 1);
++        else if (m <= 32) launch(packed_tag, std::integral_constant<int, 4>{}, 1);
++        else if (m <= 40) launch(packed_tag, std::integral_constant<int, 5>{}, 1);
++        else launch(packed_tag, std::integral_constant<int, 4>{}, 2);
++      };
++      if (packed) dispatch_m(std::true_type{});
++      else dispatch_m(std::false_type{});
+     };
+-    if (packed)
+-      dispatch_m(std::true_type{});
++    if (qkv_n == 2560)
++      dispatch_qsa(std::integral_constant<int, 80>{}, 50, 2560);
++    else if (qkv_n == 4608)
++      dispatch_qsa(std::integral_constant<int, 144>{}, 82, 4608);
+     else
+-      dispatch_m(std::false_type{});
++      dispatch_qsa(std::integral_constant<int, 288>{}, 154, 9216);
+   }
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+@@ -2911,8 +3001,8 @@ void shared_up_batch(torch::Tensor output, torch::Tensor partial,
+                      torch::Tensor x, torch::Tensor packed) {
+   const int k = x.size(1);
+   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (k == 2560 || k == 2048) &&
+-                  x.size(0) >= 2 && x.size(0) <= 64,
+-              "Shared expert batch projection requires K2048|2560 and valid M");
++                  x.size(0) <= 64 && ((k == 2048 && x.size(0) >= 1) || x.size(0) >= 2),
++              "Shared expert batch projection requires [2..64, 2560] or [1..64, 2048]");
+   const c10::cuda::CUDAGuard guard(x.device());
+   const auto* props = at::cuda::getCurrentDeviceProperties();
+   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
+@@ -2956,27 +3046,35 @@ void shared_up_batch(torch::Tensor output, torch::Tensor partial,
+           <<<grid, 256, 0, stream>>>(input, weight, out, m);
+     }
+   } else {
+-    TORCH_CHECK(packed.sizes() == at::IntArrayRef({8, 128, 2, 32, 8}) &&
+-                    (partial.numel() == 0 ||
+-                     partial.sizes() == at::IntArrayRef({8, m, 256})) &&
+-                    output.sizes() == at::IntArrayRef({m, 128}),
+-                "Invalid Qwen4 shared expert batch geometry");
+-    const dim3 grid(16, (m + 7) / 8);
+-    if (m <= 8) {
+-      if (partial.scalar_type() == at::kFloat) {
+-        shared_up_80cta_m8_kernel<float, 2048, 4>
+-            <<<64, 128, 0, stream>>>(input, weight, out, m);
++    const int64_t ht_check = packed.size(0) / 2;
++    TORCH_CHECK(
++        (ht_check == 4 || ht_check == 8 || ht_check == 16) &&
++            packed.sizes() == at::IntArrayRef({2 * ht_check, 128, 2, 32, 8}) &&
++            (partial.numel() == 0 ||
++             partial.sizes() == at::IntArrayRef({8, m, 64 * ht_check})) &&
++            output.sizes() == at::IntArrayRef({m, 32 * ht_check}),
++        "Invalid Qwen4 shared expert batch geometry");
++    auto dispatch_shared = [&](auto ht_tag) {
++      constexpr int HT = decltype(ht_tag)::value;
++      const dim3 grid(HT * 4, (m + 7) / 8);
++      if (m <= 8) {
++        if (partial.scalar_type() == at::kFloat)
++          shared_up_80cta_m8_kernel<float, 2048, HT>
++              <<<HT * 16, 128, 0, stream>>>(input, weight, out, m);
++        else
++          shared_up_80cta_m8_kernel<half, 2048, HT>
++              <<<HT * 16, 128, 0, stream>>>(input, weight, out, m);
++      } else if (partial.scalar_type() == at::kFloat) {
++        shared_up_fused_silu_kernel<float, 2048, HT>
++            <<<grid, 256, 0, stream>>>(input, weight, out, m);
+       } else {
+-        shared_up_80cta_m8_kernel<half, 2048, 4>
+-            <<<64, 128, 0, stream>>>(input, weight, out, m);
++        shared_up_fused_silu_kernel<half, 2048, HT>
++            <<<grid, 256, 0, stream>>>(input, weight, out, m);
+       }
+-    } else if (partial.scalar_type() == at::kFloat) {
+-      shared_up_fused_silu_kernel<float, 2048, 4>
+-          <<<grid, 256, 0, stream>>>(input, weight, out, m);
+-    } else {
+-      shared_up_fused_silu_kernel<half, 2048, 4>
+-          <<<grid, 256, 0, stream>>>(input, weight, out, m);
+-    }
++    };
++    if (ht_check == 4) dispatch_shared(std::integral_constant<int, 4>{});
++    else if (ht_check == 8) dispatch_shared(std::integral_constant<int, 8>{});
++    else dispatch_shared(std::integral_constant<int, 16>{});
+   }
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+@@ -3133,33 +3231,26 @@ void shared_down_gated(torch::Tensor out, torch::Tensor hidden_x,
+                     gate_w.sizes() == at::IntArrayRef({1, 2048}) &&
+                     out.sizes() == at::IntArrayRef({m, 2048}),
+                 "Invalid Qwen4 shared down+gate tensor shapes");
+-    if (k_down == 128) {
++    auto launch = [&](auto k_tag) {
++      constexpr int KD = decltype(k_tag)::value;
++      constexpr int KC = KD / 128;
+       if (m == 1) {
+-        shared_down_gated_m1_kernel<128, 2048>
++        shared_down_gated_m1_kernel<KD, 2048>
+             <<<64, 128, 0, stream>>>(hx, ao, dw, gw, op);
+       } else {
+-        // Weight [2048, 128] is 512 KiB (100% L2-resident): tile 8-row blocks
+-        // across blockIdx.y with 4 warps/CTA instead of serializing 2 warps.
+-        shared_down_gated_k128_m8_kernel<false>
++        // Use 4-warp shared_down_gated_k128_m8_kernel across TP4/TP2/TP1
++        // (K_DOWN in {128, 256, 512}) instead of 2-warp batch kernel.
++        shared_down_gated_k128_m8_kernel<false, KC>
+             <<<dim3(64, (m + 7) / 8), 128, 0, stream>>>(hx, ao, dw, gw, op,
+                                                         nullptr, m);
+       }
+-    } else {
+-      auto launch = [&](auto k_tag) {
+-        constexpr int KD = decltype(k_tag)::value;
+-        if (m == 1) {
+-          shared_down_gated_m1_kernel<KD, 2048>
+-              <<<64, 128, 0, stream>>>(hx, ao, dw, gw, op);
+-        } else {
+-          shared_down_gated_batch_kernel<KD, 1, 2048>
+-              <<<dim3(64, (m + 7) / 8), 64, 0, stream>>>(hx, ao, dw, gw, op, m);
+-        }
+-      };
+-      if (k_down == 256)
+-        launch(std::integral_constant<int, 256>{});
+-      else
+-        launch(std::integral_constant<int, 512>{});
+-    }
++    };
++    if (k_down == 128)
++      launch(std::integral_constant<int, 128>{});
++    else if (k_down == 256)
++      launch(std::integral_constant<int, 256>{});
++    else
++      launch(std::integral_constant<int, 512>{});
+   }
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+@@ -3169,8 +3260,8 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
+                          torch::Tensor bw) {
+   const int k = x.size(1);
+   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (k == 2560 || k == 2048) &&
+-                  x.size(0) >= 2 && x.size(0) <= 64,
+-              "Qwen3.8/4 MTP batched GDN requires CUDA [2..64, 2048|2560]");
++                  x.size(0) <= 64 && ((k == 2048 && x.size(0) >= 1) || x.size(0) >= 2),
++              "Qwen3.8/4 MTP batched GDN requires CUDA [2..64, 2560] or [1..64, 2048]");
+   const c10::cuda::CUDAGuard guard(x.device());
+   const auto* properties = at::cuda::getCurrentDeviceProperties();
+   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
+@@ -3224,6 +3315,60 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
+       launch(std::integral_constant<int, 5>{}, 1);
+     else
+       launch(std::integral_constant<int, 4>{}, 2);
++  } else if (qkv.size(1) == 4096) {
++    TORCH_CHECK(qw.sizes() == at::IntArrayRef({192, 128, 2, 32, 8}) &&
++                    bw.sizes() == at::IntArrayRef({1, 128, 2, 32, 8}),
++                "Invalid Qwen4 TP2 packed GDN weight geometry");
++    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 4096}) &&
++                    z.sizes() == at::IntArrayRef({m, 2048}) &&
++                    b.sizes() == at::IntArrayRef({m, 16}) &&
++                    a.sizes() == at::IntArrayRef({m, 16}),
++                "Invalid Qwen4 TP2 GDN output geometry");
++    auto launch = [&](auto groups_tag, int row_blocks) {
++      constexpr int G = decltype(groups_tag)::value;
++      gdn_input_split4_packed_kernel<G, 2048, 192, 128, 4096, 2048, 4, 16, 4>
++          <<<dim3(193, row_blocks), 128, 0, stream>>>(
++              reinterpret_cast<const half*>(x.data_ptr()),
++              reinterpret_cast<const half*>(qw.data_ptr()),
++              reinterpret_cast<const half*>(bw.data_ptr()),
++              reinterpret_cast<half*>(qkv.data_ptr()),
++              reinterpret_cast<half*>(z.data_ptr()),
++              reinterpret_cast<half*>(b.data_ptr()),
++              reinterpret_cast<half*>(a.data_ptr()), m);
++    };
++    if (m <= 8) launch(std::integral_constant<int, 1>{}, 1);
++    else if (m <= 16) launch(std::integral_constant<int, 2>{}, 1);
++    else if (m <= 24) launch(std::integral_constant<int, 3>{}, 1);
++    else if (m <= 32) launch(std::integral_constant<int, 4>{}, 1);
++    else if (m <= 40) launch(std::integral_constant<int, 5>{}, 1);
++    else launch(std::integral_constant<int, 4>{}, 2);
++  } else if (qkv.size(1) == 8192) {
++    TORCH_CHECK(qw.sizes() == at::IntArrayRef({384, 128, 2, 32, 8}) &&
++                    bw.sizes() == at::IntArrayRef({2, 128, 2, 32, 8}),
++                "Invalid Qwen4 TP1 packed GDN weight geometry");
++    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 8192}) &&
++                    z.sizes() == at::IntArrayRef({m, 4096}) &&
++                    b.sizes() == at::IntArrayRef({m, 32}) &&
++                    a.sizes() == at::IntArrayRef({m, 32}),
++                "Invalid Qwen4 TP1 GDN output geometry");
++    auto launch = [&](auto groups_tag, int row_blocks) {
++      constexpr int G = decltype(groups_tag)::value;
++      gdn_input_split4_packed_kernel<G, 2048, 384, 256, 8192, 4096, 8, 32, 4>
++          <<<dim3(386, row_blocks), 128, 0, stream>>>(
++              reinterpret_cast<const half*>(x.data_ptr()),
++              reinterpret_cast<const half*>(qw.data_ptr()),
++              reinterpret_cast<const half*>(bw.data_ptr()),
++              reinterpret_cast<half*>(qkv.data_ptr()),
++              reinterpret_cast<half*>(z.data_ptr()),
++              reinterpret_cast<half*>(b.data_ptr()),
++              reinterpret_cast<half*>(a.data_ptr()), m);
++    };
++    if (m <= 8) launch(std::integral_constant<int, 1>{}, 1);
++    else if (m <= 16) launch(std::integral_constant<int, 2>{}, 1);
++    else if (m <= 24) launch(std::integral_constant<int, 3>{}, 1);
++    else if (m <= 32) launch(std::integral_constant<int, 4>{}, 1);
++    else if (m <= 40) launch(std::integral_constant<int, 5>{}, 1);
++    else launch(std::integral_constant<int, 4>{}, 2);
+   } else {
+     TORCH_CHECK(qw.sizes() == at::IntArrayRef({96, 128, 2, 32, 8}) &&
+                     bw.sizes() == at::IntArrayRef({1, 128, 2, 32, 8}),
+@@ -3288,8 +3433,8 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
+                          torch::Tensor x, torch::Tensor qw, torch::Tensor iw) {
+   const int k = x.size(1);
+   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (k == 2560 || k == 2048) &&
+-                  x.size(0) >= 2 && x.size(0) <= 64,
+-              "Qwen3.8/4 MTP batched QSA requires CUDA [2..64, 2048|2560]");
++                  x.size(0) <= 64 && ((k == 2048 && x.size(0) >= 1) || x.size(0) >= 2),
++              "Qwen3.8/4 MTP batched QSA requires CUDA [2..64, 2560] or [1..64, 2048]");
+   const c10::cuda::CUDAGuard guard(x.device());
+   const auto* properties = at::cuda::getCurrentDeviceProperties();
+   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
+@@ -3337,6 +3482,52 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
+       launch(std::integral_constant<int, 5>{}, 1);
+     else
+       launch(std::integral_constant<int, 4>{}, 2);
++  } else if (qkv.size(1) == 4608) {
++    TORCH_CHECK(qw.sizes() == at::IntArrayRef({144, 128, 2, 32, 8}) &&
++                    iw.sizes() == at::IntArrayRef({20, 128, 2, 32, 8}),
++                "Invalid Qwen4 TP2 packed QSA weight geometry");
++    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 4608}) &&
++                    idx_qk.sizes() == at::IntArrayRef({m, 640}),
++                "Invalid Qwen4 TP2 QSA output geometry");
++    auto launch4 = [&](auto groups_tag, int row_blocks) {
++      constexpr int G = decltype(groups_tag)::value;
++      qsa_input_split4_packed_kernel<G, 2048, 144, 20, 4>
++          <<<dim3(164, row_blocks), 128, 0, stream>>>(
++              reinterpret_cast<const half*>(x.data_ptr()),
++              reinterpret_cast<const half*>(qw.data_ptr()),
++              reinterpret_cast<const half*>(iw.data_ptr()),
++              reinterpret_cast<half*>(qkv.data_ptr()),
++              reinterpret_cast<half*>(idx_qk.data_ptr()), m);
++    };
++    if (m <= 8) launch4(std::integral_constant<int, 1>{}, 1);
++    else if (m <= 16) launch4(std::integral_constant<int, 2>{}, 1);
++    else if (m <= 24) launch4(std::integral_constant<int, 3>{}, 1);
++    else if (m <= 32) launch4(std::integral_constant<int, 4>{}, 1);
++    else if (m <= 40) launch4(std::integral_constant<int, 5>{}, 1);
++    else launch4(std::integral_constant<int, 4>{}, 2);
++  } else if (qkv.size(1) == 9216) {
++    TORCH_CHECK(qw.sizes() == at::IntArrayRef({288, 128, 2, 32, 8}) &&
++                    iw.sizes() == at::IntArrayRef({20, 128, 2, 32, 8}),
++                "Invalid Qwen4 TP1 packed QSA weight geometry");
++    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 9216}) &&
++                    idx_qk.sizes() == at::IntArrayRef({m, 640}),
++                "Invalid Qwen4 TP1 QSA output geometry");
++    auto launch4 = [&](auto groups_tag, int row_blocks) {
++      constexpr int G = decltype(groups_tag)::value;
++      qsa_input_split4_packed_kernel<G, 2048, 288, 20, 4>
++          <<<dim3(308, row_blocks), 128, 0, stream>>>(
++              reinterpret_cast<const half*>(x.data_ptr()),
++              reinterpret_cast<const half*>(qw.data_ptr()),
++              reinterpret_cast<const half*>(iw.data_ptr()),
++              reinterpret_cast<half*>(qkv.data_ptr()),
++              reinterpret_cast<half*>(idx_qk.data_ptr()), m);
++    };
++    if (m <= 8) launch4(std::integral_constant<int, 1>{}, 1);
++    else if (m <= 16) launch4(std::integral_constant<int, 2>{}, 1);
++    else if (m <= 24) launch4(std::integral_constant<int, 3>{}, 1);
++    else if (m <= 32) launch4(std::integral_constant<int, 4>{}, 1);
++    else if (m <= 40) launch4(std::integral_constant<int, 5>{}, 1);
++    else launch4(std::integral_constant<int, 4>{}, 2);
+   } else {
+     TORCH_CHECK(qw.sizes() == at::IntArrayRef({80, 128, 2, 32, 8}) &&
+                     iw.sizes() == at::IntArrayRef({20, 128, 2, 32, 8}),
+@@ -3594,8 +3785,10 @@ void shared_down_gated_add_f32(torch::Tensor out, torch::Tensor hidden_x,
+               "Qwen4 shared_down_gated_add_f32 requires CUDA [1..64, 2048]");
+   const c10::cuda::CUDAGuard guard(hidden_x.device());
+   const int m = static_cast<int>(hidden_x.size(0));
+-  TORCH_CHECK(act_out.sizes() == at::IntArrayRef({m, 128}) &&
+-              down_w.sizes() == at::IntArrayRef({2048, 128}) &&
++  const int64_t k_down = act_out.dim() == 2 ? act_out.size(1) : -1;
++  TORCH_CHECK((k_down == 128 || k_down == 256 || k_down == 512) &&
++              act_out.sizes() == at::IntArrayRef({m, k_down}) &&
++              down_w.sizes() == at::IntArrayRef({2048, k_down}) &&
+               gate_w.sizes() == at::IntArrayRef({1, 2048}) &&
+               out.sizes() == at::IntArrayRef({m, 2048}) &&
+               routed_f32.sizes() == at::IntArrayRef({m, 2048}));
+@@ -3607,14 +3800,23 @@ void shared_down_gated_add_f32(torch::Tensor out, torch::Tensor hidden_x,
+                 reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0);
+   }
+   const auto stream = at::cuda::getCurrentCUDAStream();
+-  shared_down_gated_k128_m8_kernel<true>
+-      <<<dim3(64, (m + 7) / 8), 128, 0, stream>>>(
+-          reinterpret_cast<const half*>(hidden_x.data_ptr()),
+-          reinterpret_cast<const half*>(act_out.data_ptr()),
+-          reinterpret_cast<const half*>(down_w.data_ptr()),
+-          reinterpret_cast<const half*>(gate_w.data_ptr()),
+-          reinterpret_cast<half*>(out.data_ptr()), routed_f32.data_ptr<float>(),
+-          m);
++  auto launch_f32 = [&](auto kc_tag) {
++    constexpr int KC = decltype(kc_tag)::value;
++    shared_down_gated_k128_m8_kernel<true, KC>
++        <<<dim3(64, (m + 7) / 8), 128, 0, stream>>>(
++            reinterpret_cast<const half*>(hidden_x.data_ptr()),
++            reinterpret_cast<const half*>(act_out.data_ptr()),
++            reinterpret_cast<const half*>(down_w.data_ptr()),
++            reinterpret_cast<const half*>(gate_w.data_ptr()),
++            reinterpret_cast<half*>(out.data_ptr()),
++            routed_f32.data_ptr<float>(), m);
++  };
++  if (k_down == 128)
++    launch_f32(std::integral_constant<int, 1>{});
++  else if (k_down == 256)
++    launch_f32(std::integral_constant<int, 2>{});
++  else
++    launch_f32(std::integral_constant<int, 4>{});
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ 
+diff --git a/csrc/sm70_turbomind/ops/skinny_moe_qpn_sm70.cu b/csrc/sm70_turbomind/ops/skinny_moe_qpn_sm70.cu
+index 0961440..f6286c8 100644
+--- a/csrc/sm70_turbomind/ops/skinny_moe_qpn_sm70.cu
++++ b/csrc/sm70_turbomind/ops/skinny_moe_qpn_sm70.cu
+@@ -584,7 +584,7 @@ __global__ void __launch_bounds__(128, 8) skinny_nvfp4_moe_qpn_w2_nt4(
+ // Eliminates y_slots[S, N] allocation/round-trip and skinny_weighted_reduce_add
+ // while preserving full FP32 accumulation precision into a tiny L2-resident
+ // out_f32[M, N] buffer (zeroed on consume by shared_down_gated_add_f32).
+-template <int SCALE_MODE = SCALE_NVFP4_FP8_16>
++template <int SCALE_MODE = SCALE_NVFP4_FP8_16, int K_CHUNKS = 1>
+ __global__ void __launch_bounds__(128, 8)
+     skinny_nvfp4_moe_qpn_w2_nt4_reduce_f32(
+         const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
+@@ -592,6 +592,7 @@ __global__ void __launch_bounds__(128, 8)
+         float* __restrict__ out_f32, const float* __restrict__ topk_weights,
+         const int* __restrict__ perm, const int* __restrict__ gids,
+         const int* __restrict__ goff, int N, int topk) {
++  constexpr int K = 128 * K_CHUNKS;
+   __shared__ int slots[8];
+   __shared__ float sw[8];
+   __shared__ __align__(16) half xs[8][136];
+@@ -609,10 +610,11 @@ __global__ void __launch_bounds__(128, 8)
+   const int ntiles = N >> 5;
+   const int qp = (lane >> 2) & 3;
+   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+-  constexpr int G = 8;
++  constexpr int G = 8 * K_CHUNKS;
+   const uint2* cb = reinterpret_cast<const uint2*>(qcodes) +
+                     ((size_t)e * ntiles + tile) * G * 32 + lane;
+-  const int SG = (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? 4 : 8;
++  const int SG = (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? (4 * K_CHUNKS)
++                                                     : (8 * K_CHUNKS);
+   const uint8_t* sb = qscales + ((size_t)e * ntiles + tile) * SG * 32 + lane;
+   const half2 gm2 = __float2half2_rn(gscales[e] * 16384.f);
+ 
+@@ -626,38 +628,44 @@ __global__ void __launch_bounds__(128, 8)
+     }
+     __syncthreads();
+ 
++    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+     const int sr = tid >> 4;
+     const int sc = (tid & 15) * 8;
+-    *reinterpret_cast<uint4*>(&xs[sr][sc]) =
+-        sr < rows ? __ldg(reinterpret_cast<const uint4*>(
+-                        x + (size_t)slots[sr] * 128 + sc))
+-                  : make_uint4(0, 0, 0, 0);
+-    __syncthreads();
+-
+-    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+-    uint2 q_next = __ldcs(cb);
+-    uint8_t s_next = group_scale_byte<SCALE_MODE>(sb, 0);
+ #pragma unroll
+-    for (int g = 0; g < 8; g++) {
+-      const uint2 q2 = q_next;
+-      const uint8_t sb_val = s_next;
+-      if (g + 1 < 8) {
+-        q_next = __ldcs(cb + (size_t)(g + 1) * 32);
+-        s_next = group_scale_byte<SCALE_MODE>(sb, g + 1);
++    for (int kc = 0; kc < K_CHUNKS; ++kc) {
++      if (kc > 0) __syncthreads();
++      *reinterpret_cast<uint4*>(&xs[sr][sc]) =
++          sr < rows ? __ldg(reinterpret_cast<const uint4*>(
++                          x + (size_t)slots[sr] * K + kc * 128 + sc))
++                    : make_uint4(0, 0, 0, 0);
++      __syncthreads();
++
++      const int g_base = kc * 8;
++      uint2 q_next = __ldcs(cb + (size_t)g_base * 32);
++      uint8_t s_next = group_scale_byte<SCALE_MODE>(sb, g_base);
++#pragma unroll
++      for (int g = 0; g < 8; g++) {
++        const int gg = g_base + g;
++        const uint2 q2 = q_next;
++        const uint8_t sb_val = s_next;
++        if (g + 1 < 8) {
++          q_next = __ldcs(cb + (size_t)(gg + 1) * 32);
++          s_next = group_scale_byte<SCALE_MODE>(sb, gg + 1);
++        }
++        const half2 sc2 = __hmul2(decode_scale<SCALE_MODE>(sb_val), gm2);
++        half2 bq[8];
++        dequant8_tm(q2.x, sc2, bq + 0);
++        dequant8_tm(q2.y, sc2, bq + 4);
++        const unsigned* B = reinterpret_cast<const unsigned*>(bq);
++        const uint4 a01 = *reinterpret_cast<const uint4*>(&xs[r][g * 16]);
++        const uint4 a23 = *reinterpret_cast<const uint4*>(&xs[r][g * 16 + 8]);
++        const unsigned* A0 = reinterpret_cast<const unsigned*>(&a01);
++        const unsigned* A1 = reinterpret_cast<const unsigned*>(&a23);
++        SKINNY_MMA_8N8K4(c, A0[0], A0[1], B[0], B[1]);
++        SKINNY_MMA_8N8K4(c, A0[2], A0[3], B[2], B[3]);
++        SKINNY_MMA_8N8K4(c, A1[0], A1[1], B[4], B[5]);
++        SKINNY_MMA_8N8K4(c, A1[2], A1[3], B[6], B[7]);
+       }
+-      const half2 sc2 = __hmul2(decode_scale<SCALE_MODE>(sb_val), gm2);
+-      half2 bq[8];
+-      dequant8_tm(q2.x, sc2, bq + 0);
+-      dequant8_tm(q2.y, sc2, bq + 4);
+-      const unsigned* B = reinterpret_cast<const unsigned*>(bq);
+-      const uint4 a01 = *reinterpret_cast<const uint4*>(&xs[r][g * 16]);
+-      const uint4 a23 = *reinterpret_cast<const uint4*>(&xs[r][g * 16 + 8]);
+-      const unsigned* A0 = reinterpret_cast<const unsigned*>(&a01);
+-      const unsigned* A1 = reinterpret_cast<const unsigned*>(&a23);
+-      SKINNY_MMA_8N8K4(c, A0[0], A0[1], B[0], B[1]);
+-      SKINNY_MMA_8N8K4(c, A0[2], A0[3], B[2], B[3]);
+-      SKINNY_MMA_8N8K4(c, A1[0], A1[1], B[4], B[5]);
+-      SKINNY_MMA_8N8K4(c, A1[2], A1[3], B[6], B[7]);
+     }
+ 
+ #pragma unroll
+@@ -1567,37 +1575,54 @@ void skinny_moe_qpn_w2_reduce_shared_sm70(
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ 
+-void skinny_moe_qpn_w2_reduce_f32_sm70(
++__global__ __launch_bounds__(256) void w2_f32_to_f16_zero_kernel(
++    float* __restrict__ f32, half* __restrict__ out, int vec8_count) {
++  const int stride = gridDim.x * blockDim.x;
++  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < vec8_count;
++       idx += stride) {
++    const int base = idx << 3;
++    const float4 v0 = *reinterpret_cast<const float4*>(f32 + base);
++    const float4 v1 = *reinterpret_cast<const float4*>(f32 + base + 4);
++    half h[8];
++    h[0] = __float2half_rn(v0.x);
++    h[1] = __float2half_rn(v0.y);
++    h[2] = __float2half_rn(v0.z);
++    h[3] = __float2half_rn(v0.w);
++    h[4] = __float2half_rn(v1.x);
++    h[5] = __float2half_rn(v1.y);
++    h[6] = __float2half_rn(v1.z);
++    h[7] = __float2half_rn(v1.w);
++    *reinterpret_cast<uint4*>(out + base) = *reinterpret_cast<const uint4*>(h);
++    *reinterpret_cast<float4*>(f32 + base) = make_float4(0.f, 0.f, 0.f, 0.f);
++    *reinterpret_cast<float4*>(f32 + base + 4) = make_float4(0.f, 0.f, 0.f, 0.f);
++  }
++}
++
++namespace {
++void launch_w2_nt4_reduce_f32(
+     torch::Tensor x, torch::Tensor qcodes, torch::Tensor qscales,
+     torch::Tensor gscales, torch::Tensor perm, torch::Tensor gids,
+     torch::Tensor goff, torch::Tensor topk_weights, int64_t topk,
+-    torch::Tensor out_f32, int64_t num_tokens, int64_t scale_mode) {
++    torch::Tensor out_f32, int64_t num_tokens, int64_t N, int64_t scale_mode) {
++  const int64_t T = num_tokens, K = x.size(1);
++  const int64_t S = T * topk;
+   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf && x.is_contiguous() &&
+               out_f32.is_cuda() && out_f32.dtype() == torch::kFloat &&
+               out_f32.is_contiguous() && topk_weights.is_cuda() &&
+               topk_weights.dtype() == torch::kFloat &&
+               topk_weights.is_contiguous());
+-  const c10::cuda::CUDAGuard device_guard(x.device());
+-  const int64_t T = num_tokens, K = x.size(1), N = out_f32.size(1);
+-  const int64_t S = T * topk;
+-  TORCH_CHECK(K == 128 && N % 128 == 0 && x.size(0) == S &&
+-              out_f32.size(0) == T && topk_weights.numel() == S &&
+-              gids.size(0) == S && goff.size(0) == S + 1 && perm.size(0) == S);
++  TORCH_CHECK((K == 128 || K == 256 || K == 512) && N % 128 == 0 &&
++              x.size(0) == S && out_f32.size(0) >= T && out_f32.size(1) == N &&
++              topk_weights.numel() == S && gids.size(0) == S &&
++              goff.size(0) == S + 1 && perm.size(0) == S);
+   TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0);
+   const int64_t E = gscales.size(0);
+   const dim3 grid_nt4((unsigned)(N / 128), (unsigned)std::min(S, E));
+   auto stream = at::cuda::getCurrentCUDAStream();
+-  if (scale_mode == SCALE_MXFP4_E8M0_32) {
+-    skinny_nvfp4_moe_qpn_w2_nt4_reduce_f32<SCALE_MXFP4_E8M0_32>
+-        <<<grid_nt4, dim3(128), 0, stream>>>(
+-            qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),
+-            gscales.data_ptr<float>(),
+-            reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
+-            out_f32.data_ptr<float>(), topk_weights.data_ptr<float>(),
+-            perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(),
+-            (int)N, (int)topk);
+-  } else {
+-    skinny_nvfp4_moe_qpn_w2_nt4_reduce_f32<SCALE_NVFP4_FP8_16>
++  auto dispatch_sm_kc = [&](auto sm_tag, auto kc_tag) {
++    constexpr int SMv = decltype(sm_tag)::value;
++    constexpr int KC = decltype(kc_tag)::value;
++    skinny_nvfp4_moe_qpn_w2_nt4_reduce_f32<SMv, KC>
+         <<<grid_nt4, dim3(128), 0, stream>>>(
+             qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),
+             gscales.data_ptr<float>(),
+@@ -1605,7 +1630,55 @@ void skinny_moe_qpn_w2_reduce_f32_sm70(
+             out_f32.data_ptr<float>(), topk_weights.data_ptr<float>(),
+             perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(),
+             (int)N, (int)topk);
+-  }
++  };
++  auto dispatch_kc = [&](auto sm_tag) {
++    if (K == 128)
++      dispatch_sm_kc(sm_tag, std::integral_constant<int, 1>{});
++    else if (K == 256)
++      dispatch_sm_kc(sm_tag, std::integral_constant<int, 2>{});
++    else
++      dispatch_sm_kc(sm_tag, std::integral_constant<int, 4>{});
++  };
++  if (scale_mode == SCALE_MXFP4_E8M0_32)
++    dispatch_kc(std::integral_constant<int, SCALE_MXFP4_E8M0_32>{});
++  else
++    dispatch_kc(std::integral_constant<int, SCALE_NVFP4_FP8_16>{});
++}
++}  // namespace
++
++void skinny_moe_qpn_w2_reduce_f32_sm70(
++    torch::Tensor x, torch::Tensor qcodes, torch::Tensor qscales,
++    torch::Tensor gscales, torch::Tensor perm, torch::Tensor gids,
++    torch::Tensor goff, torch::Tensor topk_weights, int64_t topk,
++    torch::Tensor out_f32, int64_t num_tokens, int64_t scale_mode) {
++  const c10::cuda::CUDAGuard device_guard(x.device());
++  launch_w2_nt4_reduce_f32(x, qcodes, qscales, gscales, perm, gids, goff,
++                           topk_weights, topk, out_f32, num_tokens,
++                           out_f32.size(1), scale_mode);
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
++void skinny_moe_qpn_w2_reduce_out_sm70(
++    torch::Tensor x, torch::Tensor qcodes, torch::Tensor qscales,
++    torch::Tensor gscales, torch::Tensor perm, torch::Tensor gids,
++    torch::Tensor goff, torch::Tensor topk_weights, int64_t topk,
++    torch::Tensor out, torch::Tensor f32_scratch, int64_t num_tokens,
++    int64_t scale_mode) {
++  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kHalf &&
++              out.is_contiguous() && out.size(0) == num_tokens &&
++              out.size(1) % 128 == 0 &&
++              reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0);
++  const c10::cuda::CUDAGuard device_guard(x.device());
++  const int64_t N = out.size(1);
++  launch_w2_nt4_reduce_f32(x, qcodes, qscales, gscales, perm, gids, goff,
++                           topk_weights, topk, f32_scratch, num_tokens, N,
++                           scale_mode);
++  const int vec8_count = static_cast<int>((num_tokens * N) >> 3);
++  const int ctas = std::min(256, std::max(1, (vec8_count + 255) / 256));
++  auto stream = at::cuda::getCurrentCUDAStream();
++  w2_f32_to_f16_zero_kernel<<<ctas, 256, 0, stream>>>(
++      f32_scratch.data_ptr<float>(),
++      reinterpret_cast<half*>(out.data_ptr<at::Half>()), vec8_count);
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ 
+@@ -1627,6 +1700,11 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
+       "Tensor qscales, Tensor gscales, Tensor perm, Tensor gids, Tensor goff, "
+       "Tensor topk_weights, int topk, Tensor(a!) out_f32, int num_tokens, "
+       "int scale_mode) -> ()");
++  m.def(
++      "skinny_moe_qpn_w2_reduce_out_sm70(Tensor x, Tensor qcodes, "
++      "Tensor qscales, Tensor gscales, Tensor perm, Tensor gids, Tensor goff, "
++      "Tensor topk_weights, int topk, Tensor(a!) out, Tensor(a!) f32_scratch, "
++      "int num_tokens, int scale_mode) -> ()");
+ }
+ TORCH_LIBRARY_IMPL(_C, CUDA, m) {
+   m.impl("fp8_moe_qpn8_prepack_sm70", &fp8_moe_qpn8_prepack_sm70);
+@@ -1635,6 +1713,8 @@ TORCH_LIBRARY_IMPL(_C, CUDA, m) {
+          &skinny_moe_qpn_w2_reduce_shared_sm70);
+   m.impl("skinny_moe_qpn_w2_reduce_f32_sm70",
+          &skinny_moe_qpn_w2_reduce_f32_sm70);
++  m.impl("skinny_moe_qpn_w2_reduce_out_sm70",
++         &skinny_moe_qpn_w2_reduce_out_sm70);
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/flash-attention-v100/flash_attn_v100/flash_attn_interface.py b/flash-attention-v100/flash_attn_v100/flash_attn_interface.py
+index fb86614..e1218c3 100644
+--- a/flash-attention-v100/flash_attn_v100/flash_attn_interface.py
++++ b/flash-attention-v100/flash_attn_v100/flash_attn_interface.py
+@@ -297,6 +297,7 @@ def _assert_decode_launch_covers_seq_lens(
+     seq_lens: torch.Tensor | None,
+     *,
+     workspace_seq_capacity_hint: int | None,
++    window_span: int | None = None,
+ ) -> None:
+     """Lower-bound coverage guard with REAL rejecting power (DISCIPLINE §3).
+ 
+@@ -327,6 +328,8 @@ def _assert_decode_launch_covers_seq_lens(
+     if seq_lens is None or seq_lens.numel() == 0:
+         return
+     true_max_seq_len = int(seq_lens.max().item())
++    if window_span is not None:
++        true_max_seq_len = min(true_max_seq_len, int(window_span))
+     required_num_partitions = max(
+         1,
+         (true_max_seq_len + plan.partition_size - 1) // plan.partition_size,
+@@ -1163,13 +1166,28 @@ def flash_attn_decode_paged(
+         max_seq_len_hint = None
+         workspace_seq_capacity_hint = None
+         active_num_partitions = None
++    window_span = (
++        int(window_size_left) + 1
++        if window_size_left >= 0 and anchored_window == 0
++        else None
++    )
++    plan_max_seq_len_hint = max_seq_len_hint
++    plan_workspace_cap = workspace_seq_capacity_hint
++    if window_span is not None:
++        plan_max_seq_len_hint = (
++            min(int(plan_max_seq_len_hint), window_span)
++            if plan_max_seq_len_hint is not None
++            else window_span
++        )
++        if plan_workspace_cap is not None:
++            plan_workspace_cap = min(int(plan_workspace_cap), window_span)
+     plan = _get_decode_plan(
+         q,
+         k_cache,
+         block_table,
+-        max_seq_len_hint=max_seq_len_hint,
++        max_seq_len_hint=plan_max_seq_len_hint,
+         batch_size_hint=batch_capacity,
+-        workspace_seq_capacity_hint=workspace_seq_capacity_hint,
++        workspace_seq_capacity_hint=plan_workspace_cap,
+         active_num_partitions=active_num_partitions,
+         partition_size_hint=partition_size_hint,
+         _runtime=_runtime,
+@@ -1177,7 +1195,8 @@ def flash_attn_decode_paged(
+     _assert_decode_launch_covers_seq_lens(
+         plan,
+         seq_lens,
+-        workspace_seq_capacity_hint=workspace_seq_capacity_hint,
++        workspace_seq_capacity_hint=plan_workspace_cap,
++        window_span=window_span,
+     )
+     if (
+         (_runtime.policy.scalar_fast if _runtime is not None else _legacy.scalar_fast())
+diff --git a/flash-attention-v100/kernel/flash_decode_paged.cu b/flash-attention-v100/kernel/flash_decode_paged.cu
+index c946c67..078719a 100644
+--- a/flash-attention-v100/kernel/flash_decode_paged.cu
++++ b/flash-attention-v100/kernel/flash_decode_paged.cu
+@@ -1069,8 +1069,7 @@ __global__ void flash_attention_decode_partition_kernel(
+                                                route_seq_len_final)) {
+     return;
+   }
+-  const int start_token_idx = partition_idx * PARTITION_SIZE;
+-  if (seq_len <= 0 || start_token_idx >= seq_len) {
++  if (seq_len <= 0 || partition_idx * PARTITION_SIZE >= seq_len) {
+     return;
+   }
+   const int runtime_num_partitions = active_num_partitions[0];
+@@ -1088,6 +1087,9 @@ __global__ void flash_attention_decode_partition_kernel(
+   const int max_token_idx =
+       window_size_right >= 0 ? min(seq_len - 1, query_pos + window_size_right)
+                              : seq_len - 1;
++  const int part_base =
++      (!ANCHORED_SWA && window_size_left >= 0) ? min_token_idx : 0;
++  const int start_token_idx = part_base + partition_idx * PARTITION_SIZE;
+   const int part_start = max(start_token_idx, min_token_idx);
+   const int part_end = min(start_token_idx + PARTITION_SIZE, max_token_idx + 1);
+ 
+diff --git a/vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py b/vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py
+index edf7f08..cb2052b 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py
+@@ -328,6 +328,19 @@ def rebase_e8m0_for_fp16(
+     return torch.pow(2.0, -shift.to(torch.float32))
+ 
+ 
++_W2_REDUCE_F32_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
++
++
++def _get_w2_reduce_f32_scratch(device: torch.device, n: int) -> torch.Tensor:
++    dev_idx = 0 if device.index is None else int(device.index)
++    key = (dev_idx, n)
++    buf = _W2_REDUCE_F32_SCRATCH.get(key)
++    if buf is None or buf.device != device:
++        buf = torch.zeros((64, n), dtype=torch.float32, device=device)
++        _W2_REDUCE_F32_SCRATCH[key] = buf
++    return buf
++
++
+ @dataclass(frozen=True)
+ class _ScaleCaches:
+     """Per-expert scales in the forms the two serving paths read."""
+@@ -1110,7 +1123,36 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
+                 self._scale_mode,
+             )
+             self.activation(activation, inter, y13)
+-        y2 = torch.empty((num_slots, w2.size(1)), dtype=inter.dtype, device=device)
++        out_dim = w2.size(1)
++        if (
++            num_tokens <= 64
++            and inter_dim in (128, 256, 512)
++            and out_dim % 128 == 0
++            and self._scale_mode in (0, 1)
++            and output.is_contiguous()
++            and output.data_ptr() % 16 == 0
++            and topk_weights.dtype == torch.float32
++            and topk_weights.is_contiguous()
++            and hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_out_sm70")
++        ):
++            f32_scratch = _get_w2_reduce_f32_scratch(device, out_dim)
++            torch.ops._C.skinny_moe_qpn_w2_reduce_out_sm70(
++                inter,
++                w2,
++                scales.w2_scales_u8,
++                scales.g2_t,
++                perm,
++                gids32,
++                goff32,
++                topk_weights,
++                top_k,
++                output,
++                f32_scratch,
++                num_tokens,
++                self._scale_mode,
++            )
++            return
++        y2 = torch.empty((num_slots, out_dim), dtype=inter.dtype, device=device)
+         w2_splitk = skinny_w2_splitk(num_tokens, inter_dim)
+         torch.ops._C.skinny_moe_qpn_sm70(
+             inter,
+diff --git a/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a4_nvfp4.py b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a4_nvfp4.py
+index c78abef..ae91fdf 100644
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a4_nvfp4.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a4_nvfp4.py
+@@ -328,6 +328,24 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
+         shared_experts_input: torch.Tensor | None,
+     ) -> torch.Tensor:
+         assert self.moe_kernel is not None
++        maybe_pf = getattr(
++            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
++        )
++        if maybe_pf is not None:
++            pf_out = maybe_pf(
++                layer=layer,
++                hidden_states=x,
++                w1=layer.w13_weight,
++                w2=layer.w2_weight,
++                topk_weights=topk_weights,
++                topk_ids=topk_ids,
++                activation=layer.activation,
++                expert_map=layer.expert_map,
++                apply_router_weight_on_input=layer.apply_router_weight_on_input,
++                shared_experts=shared_experts,
++            )
++            if pf_out is not None:
++                return pf_out
+         return self.moe_kernel.apply(
+             x,
+             layer.w13_weight,
+diff --git a/vllm/model_executor/layers/quantization/sm70_dflash2_fp16.py b/vllm/model_executor/layers/quantization/sm70_dflash2_fp16.py
+index def809a..42c65b9 100644
+--- a/vllm/model_executor/layers/quantization/sm70_dflash2_fp16.py
++++ b/vllm/model_executor/layers/quantization/sm70_dflash2_fp16.py
+@@ -18,12 +18,21 @@ _GEOMETRY = {
+     (5120, 1024): (32, 8),
+     (8704, 5120): (32, 16),
+     (5120, 4352): (32, 8),
+-    # Qwen4-35B-A3B DFlash2 (H=2048)
++    # Qwen4-35B-A3B DFlash2 (H=2048) - TP4 / TP2 / TP1
+     (512, 2048): (16, 16),
+     (768, 2048): (32, 16),
+     (2048, 512): (32, 8),
+     (3072, 2048): (32, 16),
+     (2048, 1536): (32, 8),
++    (1024, 2048): (32, 16),
++    (1280, 2048): (32, 16),
++    (2048, 1024): (32, 8),
++    (6144, 2048): (32, 16),
++    (2048, 3072): (32, 16),
++    (2048, 2048): (32, 16),
++    (2560, 2048): (32, 16),
++    (12288, 2048): (32, 16),
++    (2048, 6144): (32, 16),
+ }
+ 
+ 
+diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
+index 8609a93..8ba5202 100644
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -424,7 +424,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
+             and vllm_config.speculative_config is not None
+             and get_dflash_num_query_tokens(vllm_config.speculative_config) == 8
+             and vllm_config.model_config.dtype == torch.float16
+-            and get_tensor_model_parallel_world_size() in (2, 4)
++            and get_tensor_model_parallel_world_size() in (1, 2, 4)
+             and current_platform.is_device_capability(
+                 70, device_id=torch.accelerator.current_device_index()
+             )
+diff --git a/vllm/model_executor/models/runtime_defaults.py b/vllm/model_executor/models/runtime_defaults.py
+index 39f893b..ff9c104 100644
+--- a/vllm/model_executor/models/runtime_defaults.py
++++ b/vllm/model_executor/models/runtime_defaults.py
+@@ -422,7 +422,7 @@ def apply_runtime_defaults(cfg, defaults, phase: str, *, is_sm70: bool):
+             and cfg.parallel_config.decode_context_parallel_size in (1, 2)
+             and cfg.parallel_config.prefill_context_parallel_size == 1
+             and getattr(cfg.model_config, "quantization", None)
+-            in ("gguf", "modelopt", "modelopt_fp4", "modelopt_mixed")
++            in ("gguf", "modelopt", "modelopt_fp4", "modelopt_mixed", "compressed-tensors", "awq")
+         ):
+             layers = cfg.kernel_config.layer_execution
+             if layers.sources.get("ple_prefill_conv") != "typed":
+diff --git a/vllm/models/qwen4_exp/common/kv_policy.py b/vllm/models/qwen4_exp/common/kv_policy.py
+index 171f9f8..b0f75be 100644
+--- a/vllm/models/qwen4_exp/common/kv_policy.py
++++ b/vllm/models/qwen4_exp/common/kv_policy.py
+@@ -137,8 +137,13 @@ def resolve_qsa_host_kv(cfg) -> bool:
+         getattr(model.hf_text_config, "indexer_budget", 0) % 4
+     ):
+         reason = "host staging requires complete four-token selector pages"
+-    elif model.get_num_kv_heads(cfg.parallel_config) != 1:
+-        reason = "host writer requires one TP-local KV head"
++    elif model.get_num_kv_heads(cfg.parallel_config) < 1:
++        reason = "host writer requires at least one TP-local KV head"
++    elif (
++        cfg.parallel_config.decode_context_parallel_size > 1
++        and model.get_num_kv_heads(cfg.parallel_config) != 1
++    ):
++        reason = "host QSA DCP requires one TP-local KV head"
+     elif cfg.parallel_config.decode_context_parallel_size not in (1, 2) or (
+         cfg.parallel_config.prefill_context_parallel_size != 1
+     ):
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 29bf490..bfcd176 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -1640,8 +1640,12 @@ def _make_qwen38_decode_compile_config(vllm_config: VllmConfig) -> VllmConfig:
+     compilation_config.compilation_time = 0.0
+     capture_sizes = compilation_config.cudagraph_capture_sizes or [1]
+     max_decode_tokens = max(capture_sizes)
++    main_max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
++    compile_range_end = max_decode_tokens
++    if main_max_tokens is not None:
++        compile_range_end = max(compile_range_end, main_max_tokens + 1)
+     decode_config.scheduler_config.max_num_batched_tokens = max_decode_tokens
+-    compilation_config.compile_ranges_endpoints = [max_decode_tokens]
++    compilation_config.compile_ranges_endpoints = [compile_range_end]
+     compilation_config.compile_sizes = []
+     compilation_config.cache_dir = ""
+     compilation_config.local_cache_dir = ""
+@@ -1722,7 +1726,15 @@ class Qwen4ExpForCausalLM(
+             and current_platform.is_device_capability(70)
+             and self.model_config.dtype == torch.float16
+             and self.model_config.quantization
+-            in ("fp8", "gguf", "modelopt", "modelopt_fp4", "modelopt_mixed")
++            in (
++                "fp8",
++                "gguf",
++                "modelopt",
++                "modelopt_fp4",
++                "modelopt_mixed",
++                "compressed-tensors",
++                "awq",
++            )
+             and not self.vllm_config.kernel_config.sm70_hcx_diagnostics
+             and self.vllm_config.lora_config is None
+             and self.vllm_config.compilation_config.dynamic_shapes_config.type
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+index 7fd3fb9..5f92451 100644
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -268,7 +268,7 @@ def _mtp_fp8_experts_supported(
+         )
+         and draft_vllm_config.model_config.dtype == torch.float16
+         and draft_quant_config.get_name()
+-        in ("awq", "modelopt_fp4", "modelopt_mixed", "fp8")
++        in ("awq", "modelopt_fp4", "modelopt_mixed", "fp8", "compressed-tensors")
+         and not draft_vllm_config.parallel_config.enable_expert_parallel
+         and speculative_config.rejection_sample_method == "standard"
+     )
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/device_kv_attention.py b/vllm/models/qwen4_exp/nvidia/ops/device_kv_attention.py
+index 557d8cf..360a1a8 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/device_kv_attention.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/device_kv_attention.py
+@@ -151,10 +151,10 @@ def device_history_attention(
+         query.dtype == torch.float16
+         and 0 < query.shape[0] <= rows_limit
+         and query.shape[1] > 0
+-        and query.shape[1] % 6 == 0
++        and (query.shape[1] % 6 == 0 or query.shape[1] % 8 == 0)
+         and query.shape[2] == 256
+     ):
+-        state.device_history_reason = "requires_M1_resolve_rows_H6x_D256"
++        state.device_history_reason = "requires_M1_resolve_rows_H6x_or_H8x_D256"
+         return False
+     if (
+         query.data_ptr() % 16
+diff --git a/vllm/models/qwen4_exp/nvidia/ple_layer.py b/vllm/models/qwen4_exp/nvidia/ple_layer.py
+index fb78764..68e305e 100644
+--- a/vllm/models/qwen4_exp/nvidia/ple_layer.py
++++ b/vllm/models/qwen4_exp/nvidia/ple_layer.py
+@@ -2260,6 +2260,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
+         # workers, so preserve the model-dtype scale contract explicitly for
+         # its checkpoint-only load path.
+         self.ple_embedding._offload_model_dtype = model_config.dtype
++        self.ple_embedding.embedding_dim = int(config.ple_embed_dim)
+         from vllm.model_executor.kernels.ple.gguf_packed_result import (
+             packed_result_layout,
+         )
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index 1c1c48c..51b6848 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -1387,24 +1387,52 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             ):
+                 prealloc_cache = None
+             self._prealloc_gpu_page_cache = None
+-            self.host_kv = HostQSAKV(
+-                kv_cache.shape[0],
+-                kv_cache.shape[2],
+-                self.head_dim,
+-                kv_cache.device,
+-                hot_tokens=self.host_kv_hot_tokens,
+-                rows=self.host_kv_staging_rows,
+-                history=kv_cache,
+-                width=host_width,
+-                device_reference=self.host_kv_device_reference,
+-                direct_device=self.host_kv_direct_device,
+-                is_speculative_draft=self.host_kv_is_draft,
+-                resolve_rows=max(32, min(64, self.host_kv_decode_rows)),
+-                hot_fp8=self.host_kv_hot_fp8,
+-                gpu_page_cache=prealloc_cache,
+-            )
++            if self.num_kv_heads == 1:
++                self.host_kv = HostQSAKV(
++                    kv_cache.shape[0],
++                    kv_cache.shape[2],
++                    self.head_dim,
++                    kv_cache.device,
++                    hot_tokens=self.host_kv_hot_tokens,
++                    rows=self.host_kv_staging_rows,
++                    history=kv_cache,
++                    width=host_width,
++                    device_reference=self.host_kv_device_reference,
++                    direct_device=self.host_kv_direct_device,
++                    is_speculative_draft=self.host_kv_is_draft,
++                    resolve_rows=max(32, min(64, self.host_kv_decode_rows)),
++                    hot_fp8=self.host_kv_hot_fp8,
++                    gpu_page_cache=prealloc_cache,
++                )
++                self.host_kv_heads = [self.host_kv]
++            else:
++                blocks, page_size = int(kv_cache.shape[0]), int(kv_cache.shape[2])
++                flat = kv_cache.reshape(-1)
++                per_head = blocks * 2 * page_size * self.head_dim
++                self.host_kv_heads = [
++                    HostQSAKV(
++                        blocks,
++                        page_size,
++                        self.head_dim,
++                        kv_cache.device,
++                        hot_tokens=self.host_kv_hot_tokens,
++                        rows=self.host_kv_staging_rows,
++                        history=flat[h * per_head : (h + 1) * per_head].view(
++                            blocks, 2, page_size, 1, self.head_dim
++                        ),
++                        width=host_width,
++                        device_reference=self.host_kv_device_reference,
++                        direct_device=self.host_kv_direct_device,
++                        is_speculative_draft=self.host_kv_is_draft,
++                        resolve_rows=max(32, min(64, self.host_kv_decode_rows)),
++                        hot_fp8=self.host_kv_hot_fp8,
++                        gpu_page_cache=prealloc_cache if h == 0 else None,
++                    )
++                    for h in range(self.num_kv_heads)
++                ]
++                self.host_kv = self.host_kv_heads[0]
+             if not self.host_kv_is_draft:
+-                _TARGET_HOST_KV.append(self.host_kv)
++                _TARGET_HOST_KV.extend(self.host_kv_heads)
+             if (
+                 not self.host_kv_device_reference
+                 and self.host_kv_prefill_stage_tokens > 0
+@@ -1439,23 +1467,32 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         gate,
+         workspace,
+         lse=None,
++        state=None,
+     ) -> None:
+         from .ops.device_kv_attention import PREFILL_ROWS
+         from .ops.host_kv import merge_windows
+ 
+-        state = self.host_kv
++        if state is None:
++            state = self.host_kv
+         rows = query.shape[0]
+         total_heads = query.shape[1]
+-        acc = torch.empty((rows, 6, 256), dtype=torch.float32, device=query.device)
++        head_chunk = 8 if (total_heads % 8 == 0 and total_heads % 6 != 0) else 6
++        acc = torch.empty(
++            (rows, head_chunk, 256), dtype=torch.float32, device=query.device
++        )
+         part = torch.empty_like(acc)
+-        acc_state = torch.empty((rows, 6, 2), dtype=torch.float32, device=query.device)
++        acc_state = torch.empty(
++            (rows, head_chunk, 2), dtype=torch.float32, device=query.device
++        )
+         part_state = torch.empty_like(acc_state)
+         gate_rows = gate.view_as(query) if gate is not None else None
+-        for h0 in range(0, total_heads, 6):
+-            q_chunk = query[:, h0 : h0 + 6, :]
+-            out_chunk = output[:, h0 : h0 + 6, :]
+-            gate_chunk = gate_rows[:, h0 : h0 + 6, :] if gate_rows is not None else None
+-            lse_chunk = lse[:, h0 : h0 + 6] if lse is not None else None
++        for h0 in range(0, total_heads, head_chunk):
++            q_chunk = query[:, h0 : h0 + head_chunk, :]
++            out_chunk = output[:, h0 : h0 + head_chunk, :]
++            gate_chunk = (
++                gate_rows[:, h0 : h0 + head_chunk, :] if gate_rows is not None else None
++            )
++            lse_chunk = lse[:, h0 : h0 + head_chunk] if lse is not None else None
+             for number, plan in enumerate(windows):
+                 history, scales, staged_table = state.stage_history(
+                     table, lengths, self.host_kv_prefill_stage_tokens, plan
+@@ -1827,17 +1864,72 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             output.copy_(merged)
+             _qsa_output_gate(output, gate.view_as(output))
+             return
+-        self._host_kv_forward_local(
+-            query,
+-            indices,
+-            table,
+-            requests,
+-            positions,
+-            lengths,
+-            output,
+-            gate,
+-            metadata=metadata,
+-        )
++        host_kv_heads = getattr(self, "host_kv_heads", None)
++        if not host_kv_heads or len(host_kv_heads) == 1:
++            self._host_kv_forward_local(
++                query,
++                indices,
++                table,
++                requests,
++                positions,
++                lengths,
++                output,
++                gate,
++                metadata=metadata,
++            )
++            return
++        group = self.num_heads // len(host_kv_heads)
++        gate_rows = gate.view_as(query) if gate is not None else None
++        raw_new_kv = getattr(self, "_host_kv_new", None)
++        self._host_kv_new = None
++        nk_heads = nv_heads = nslots = None
++        if raw_new_kv is not None:
++            nk, nv, nslots = raw_new_kv
++            nk_heads = nk.view(-1, len(host_kv_heads), self.head_dim)
++            nv_heads = nv.view(-1, len(host_kv_heads), self.head_dim)
++        for h, state in enumerate(host_kv_heads):
++            h0, h1 = h * group, (h + 1) * group
++            head_new_kv = (
++                (
++                    nk_heads[:, h : h + 1, :].contiguous(),
++                    nv_heads[:, h : h + 1, :].contiguous(),
++                    nslots,
++                )
++                if nk_heads is not None and nv_heads is not None
++                else None
++            )
++            self._host_kv_forward_local(
++                query[:, h0:h1, :],
++                indices,
++                table,
++                requests,
++                positions,
++                lengths,
++                output[:, h0:h1, :],
++                gate_rows[:, h0:h1, :] if gate_rows is not None else None,
++                metadata=metadata,
++                state=state,
++                new_kv=head_new_kv,
++            )
++
++    def _write_host_kv(
++        self,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        slots: torch.Tensor,
++    ) -> None:
++        host_kv_heads = getattr(self, "host_kv_heads", None)
++        if not host_kv_heads or len(host_kv_heads) == 1:
++            self.host_kv.write(key, value, slots)
++            return
++        k = key.view(-1, len(host_kv_heads), self.head_dim)
++        v = value.view(-1, len(host_kv_heads), self.head_dim)
++        for h, state in enumerate(host_kv_heads):
++            state.write(
++                k[:, h : h + 1, :].contiguous(),
++                v[:, h : h + 1, :].contiguous(),
++                slots,
++            )
+ 
+     def _host_kv_forward_local(
+         self,
+@@ -1851,16 +1943,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         gate,
+         metadata=None,
+         lse=None,
++        state=None,
++        new_kv=None,
+     ) -> None:
+         from .ops.host_kv_attention import host_qsa_attention
+ 
+-        state = self.host_kv
++        if state is None:
++            state = self.host_kv
+         workspace = None
+         if (
+             self.host_kv_prefill_stage_tokens
+             and query.shape[0] > max(state.resolve_rows, self.host_kv_decode_rows)
+             and query.shape[1] > 0
+-            and query.shape[1] % 6 == 0
++            and (query.shape[1] % 6 == 0 or query.shape[1] % 8 == 0)
+             and query.shape[2] == 256
+             and indices.shape[1] <= state.width
+         ):
+@@ -1871,7 +1966,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+ 
+             workspace = prefill_history_workspace(state)
+         if workspace is None and getattr(self, "_host_kv_write_deferred", False):
+-            state.write(*self._host_kv_new)
++            deferred = new_kv if new_kv is not None else self._host_kv_new
++            self._host_kv_new = None
++            state.write(*deferred)
+             self._host_kv_write_deferred = False
+ 
+         if workspace is not None:
+@@ -2001,8 +2098,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             # Pages holding only this step's tokens are written into the stage
+             # buffer directly (write_staged) instead of being copied back from
+             # the host they were just written to.
+-            new_kv = getattr(self, "_host_kv_new", None)
+-            self._host_kv_new: tuple[torch.Tensor, ...] | None = None
++            if new_kv is None:
++                new_kv = getattr(self, "_host_kv_new", None)
++                self._host_kv_new = None
+             upto = None
+             if plan and new_kv is not None:
+                 if len(plan) >= 7 and plan[6] is not None:
+@@ -2173,6 +2271,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+                         gate,
+                         workspace,
+                         lse=lse,
++                        state=state,
+                     )
+                     logger.info_once(
+                         "QSA prefill stages host history in %d windows.",
+@@ -2183,6 +2282,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             state.device_history_workspace is not None
+             and state.device_history_hot
+             and indices.shape[1] == state.width
++            and (query.shape[1] % 6 == 0 or query.shape[1] % 8 == 0)
+         ):
+             # The native reader needs no staging: one resolve and one launch per
+             # resolve_rows slice. Rows are independent, so slicing does not
+@@ -2479,7 +2579,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             else:
+                 state = self.host_kv
+                 can_defer_host_write = bool(
+-                    not self.host_kv_is_draft
++                    self.num_kv_heads == 1
++                    and not self.host_kv_is_draft
+                     and state._gpu_cache_cap > 0
+                     and self.host_kv_prefill_stage_tokens > 0
+                     and not dense
+@@ -2494,7 +2595,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+                     )
+                     self._host_kv_write_deferred = True
+                 else:
+-                    state.write(
++                    self._write_host_kv(
+                         key[:num_tokens],
+                         value[:num_tokens],
+                         main_metadata.slot_mapping[:num_tokens],
+@@ -2550,7 +2651,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             self._host_kv_write_deferred = False
+             deferred_kv = getattr(self, "_host_kv_new", None)
+             if deferred_kv is not None:
+-                self.host_kv.write(*deferred_kv)
++                self._write_host_kv(*deferred_kv)
+         # Drop transient per-step K/V slices so QKV backing storage is not
+         # pinned across decode steps on all QSA layers.
+         self._host_kv_new = None
+@@ -2708,7 +2809,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         key = k.view(hidden_states.shape[0], self.num_kv_heads, self.head_dim)
+         value = v.view(hidden_states.shape[0], self.num_kv_heads, self.head_dim)
+         if self.host_kv_enabled:
+-            self.host_kv.write(
++            self._write_host_kv(
+                 key[:num_tokens],
+                 value[:num_tokens],
+                 main_metadata.slot_mapping[:num_tokens],
+@@ -2802,7 +2903,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         key = k.view(total_rows, self.num_kv_heads, self.head_dim)
+         value = v.view(total_rows, self.num_kv_heads, self.head_dim)
+ 
+-        self.host_kv.write(
++        self._write_host_kv(
+             key[:num_tokens],
+             value[:num_tokens],
+             main_metadata.slot_mapping[:num_tokens],
+diff --git a/vllm/models/qwen4_exp/nvidia/sm70_fp16_gemv.py b/vllm/models/qwen4_exp/nvidia/sm70_fp16_gemv.py
+index 8f82cf1..f8989b2 100644
+--- a/vllm/models/qwen4_exp/nvidia/sm70_fp16_gemv.py
++++ b/vllm/models/qwen4_exp/nvidia/sm70_fp16_gemv.py
+@@ -13,6 +13,7 @@ from __future__ import annotations
+ 
+ from types import MethodType
+ from typing import NamedTuple
++import weakref
+ 
+ import torch
+ from torch import nn
+@@ -55,20 +56,32 @@ _SHARED_UP_SUFFIX = ".mlp.shared_expert.gate_up_proj"
+ _ROLE_PLANS: tuple[tuple[str, tuple[int, int], _GemvPlan], ...] = (
+     (_HC_DOWN_SUFFIX, (336, 10240), _GemvPlan(512, 4, 1)),
+     (_HC_DOWN_SUFFIX, (272, 8192), _GemvPlan(512, 4, 1)),
++    (_GDN_QKVZ_SUFFIX, (12288, 2048), _GemvPlan(512, 2, 0)),
++    (_GDN_QKVZ_SUFFIX, (6144, 2048), _GemvPlan(512, 2, 0)),
+     (_GDN_QKVZ_SUFFIX, (4096, 2560), _GemvPlan(512, 2, 0)),
+     (_GDN_QKVZ_SUFFIX, (3072, 2048), _GemvPlan(512, 2, 0)),
++    (_GDN_BA_SUFFIX, (64, 2048), _GemvPlan(512, 4, 0)),
++    (_GDN_BA_SUFFIX, (32, 2048), _GemvPlan(512, 4, 0)),
+     (_GDN_BA_SUFFIX, (24, 2560), _GemvPlan(512, 4, 0)),
+     (_GDN_BA_SUFFIX, (16, 2048), _GemvPlan(512, 4, 0)),
++    (_GDN_OUT_SUFFIX, (2048, 4096), _GemvPlan(512, 4, 1)),
++    (_GDN_OUT_SUFFIX, (2048, 2048), _GemvPlan(512, 4, 1)),
+     (_GDN_OUT_SUFFIX, (2560, 1536), _GemvPlan(512, 4, 1)),
+     (_GDN_OUT_SUFFIX, (2048, 1024), _GemvPlan(512, 4, 1)),
++    (_QSA_QKV_SUFFIX, (9216, 2048), _GemvPlan(512, 2, 0)),
++    (_QSA_QKV_SUFFIX, (4608, 2048), _GemvPlan(512, 2, 0)),
+     (_QSA_QKV_SUFFIX, (3584, 2560), _GemvPlan(512, 2, 0)),
+     (_QSA_QKV_SUFFIX, (2560, 2048), _GemvPlan(512, 2, 0)),
++    (_QSA_OUT_SUFFIX, (2048, 4096), _GemvPlan(512, 4, 1)),
++    (_QSA_OUT_SUFFIX, (2048, 2048), _GemvPlan(512, 4, 1)),
+     (_QSA_OUT_SUFFIX, (2560, 1536), _GemvPlan(512, 4, 0)),
+     (_QSA_OUT_SUFFIX, (2048, 1024), _GemvPlan(512, 4, 0)),
+     (_QSA_INDEX_SUFFIX, (640, 2560), _GemvPlan(512, 2, 0)),
+     (_QSA_INDEX_SUFFIX, (640, 2048), _GemvPlan(512, 2, 0)),
+     (_ROUTER_SUFFIX, (512, 2560), _GemvPlan(1024, 8, 0)),
+     (_ROUTER_SUFFIX, (256, 2048), _GemvPlan(1024, 8, 0)),
++    (_SHARED_UP_SUFFIX, (1024, 2048), _GemvPlan(512, 4, 0)),
++    (_SHARED_UP_SUFFIX, (512, 2048), _GemvPlan(512, 4, 0)),
+ )
+ 
+ # Retain the legacy two-argument custom-op behavior for external callers.
+@@ -309,7 +322,9 @@ def _mtp_active() -> bool:
+             return True
+     cfg = get_current_vllm_config_or_none()
+     spec = getattr(cfg, "speculative_config", None) if cfg is not None else None
+-    return bool(spec is not None and getattr(spec, "method", None) in ("mtp", "dflash"))
++    return bool(
++        spec is not None and getattr(spec, "method", None) in ("mtp", "dflash", "dflash2")
++    )
+ 
+ 
+ def _is_packed_row_major(tensor: torch.Tensor) -> bool:
+@@ -418,10 +433,77 @@ def _batch_piecewise(x: torch.Tensor) -> bool:
+     )
+ 
+ 
++def _unpack_packed_weight(
++    packed: torch.Tensor, kind: int, orig_n: int
++) -> torch.Tensor:
++    if kind == 0:
++        w = (
++            packed.detach()
++            .permute(0, 3, 1, 2, 4)
++            .contiguous()
++            .reshape(-1, packed.shape[1] * 16)
++        )
++        return w[:orig_n] if (orig_n > 0 and w.shape[0] != orig_n) else w
++    if kind == 1:
++        return (
++            packed.detach()
++            .permute(0, 3, 1, 2, 4)
++            .contiguous()
++            .reshape(288, 8192)[:272]
++        )
++    if kind == 2:
++        return (
++            packed.detach()
++            .permute(3, 0, 4, 1, 2, 5)
++            .contiguous()
++            .reshape(8192, 256)
++        )
++    raise ValueError(f"Unknown packed weight kind: {kind}")
++
++
++def _qwen38_sm70_packed_linear(
++    x: torch.Tensor,
++    packed: torch.Tensor,
++    kind: int,
++    orig_n: int,
++    bias: torch.Tensor | None = None,
++) -> torch.Tensor:
++    w = _unpack_packed_weight(packed, kind, orig_n)
++    return torch.nn.functional.linear(x, w, bias)
++
++
++def _qwen38_sm70_packed_linear_fake(
++    x: torch.Tensor,
++    packed: torch.Tensor,
++    kind: int,
++    orig_n: int,
++    bias: torch.Tensor | None = None,
++) -> torch.Tensor:
++    del bias
++    out_n = (
++        orig_n
++        if orig_n > 0
++        else (packed.shape[0] * 32 if kind == 0 else (272 if kind == 1 else 8192))
++    )
++    return x.new_empty((*x.shape[:-1], out_n))
++
++
++direct_register_custom_op(
++    op_name="qwen38_sm70_packed_linear",
++    op_func=_qwen38_sm70_packed_linear,
++    fake_impl=_qwen38_sm70_packed_linear_fake,
++)
++
++
+ def _qwen38_sm70_shared_up(
+     x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor | None
+ ) -> torch.Tensor:
+-    inter = weight.shape[0] // 2
++    inter = (
++        (packed.shape[0] * 32) // 2
++        if (weight.numel() == 0 and packed is not None)
++        else weight.shape[0] // 2
++    )
++    min_rows = 1 if (x.ndim >= 2 and x.shape[1] == 2048 and inter == 512) else 2
+     mtp_shared_ok = bool(
+         _mtp_active()
+         and packed is not None
+@@ -429,10 +511,10 @@ def _qwen38_sm70_shared_up(
+         and not envs.VLLM_BATCH_INVARIANT
+         and not torch.backends.cuda.matmul.allow_fp16_accumulation
+         and x.ndim == 2
+-        and 2 <= x.shape[0] <= 64
++        and min_rows <= x.shape[0] <= 64
+         and (
+             (x.shape[1] == 2560 and inter == 160)
+-            or (x.shape[1] == 2048 and inter == 128)
++            or (x.shape[1] == 2048 and inter in (128, 256, 512))
+         )
+         and x.is_cuda
+         and x.dtype == torch.float16
+@@ -472,6 +554,8 @@ def _qwen38_sm70_shared_up(
+             partial.dtype,
+         )
+         return out
++    if weight.numel() == 0 and packed is not None:
++        weight = _unpack_packed_weight(packed, 0, inter * 2)
+     gate_up = torch.nn.functional.linear(x, weight)
+     out = gate_up.new_empty((*gate_up.shape[:-1], inter))
+     torch.ops._C.silu_and_mul(out, gate_up)
+@@ -481,7 +565,12 @@ def _qwen38_sm70_shared_up(
+ def _qwen38_sm70_shared_up_fake(
+     x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor | None
+ ) -> torch.Tensor:
+-    return x.new_empty((*x.shape[:-1], weight.shape[0] // 2))
++    inter = (
++        (packed.shape[0] * 32) // 2
++        if (weight.numel() == 0 and packed is not None)
++        else weight.shape[0] // 2
++    )
++    return x.new_empty((*x.shape[:-1], inter))
+ 
+ 
+ direct_register_custom_op(
+@@ -779,6 +868,8 @@ def _dense_batch_limit(role: str, shape: tuple[int, ...]) -> int:
+     if role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)) and shape in (
+         (2560, 1536),
+         (2048, 1024),
++        (2048, 2048),
++        (2048, 4096),
+     ):
+         return 8
+     return 0
+@@ -794,7 +885,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
+     mtp_out_2048 = bool(
+         _mtp_active()
+         and role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX))
+-        and wshape == (2048, 1024)
++        and wshape in ((2048, 1024), (2048, 2048), (2048, 4096))
+     )
+     mtp_out = mtp_out_2560 or mtp_out_2048
+     limit = (
+@@ -813,7 +904,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
+             mtp_out
+             or not (
+                 torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+-                and wshape in ((2560, 1536), (2048, 1024))
++                and wshape in ((2560, 1536), (2048, 1024), (2048, 2048), (2048, 4096))
+                 and x.shape[0] < 8
+             )
+         )
+@@ -838,6 +929,10 @@ def _pack_gdn_input_weight(weight: torch.Tensor) -> torch.Tensor:
+         (24, 2560),
+         (3072, 2048),
+         (16, 2048),
++        (6144, 2048),
++        (32, 2048),
++        (12288, 2048),
++        (64, 2048),
+     ):
+         raise ValueError("Unsupported packed GDN input weight")
+     weight = weight.detach()
+@@ -856,6 +951,8 @@ def _pack_qsa_input_weight(weight: torch.Tensor) -> torch.Tensor:
+         (640, 2560),
+         (2560, 2048),
+         (640, 2048),
++        (4608, 2048),
++        (9216, 2048),
+     ):
+         raise ValueError("Unsupported packed QSA input weight")
+     k_groups = weight.shape[1] // 16
+@@ -872,13 +969,28 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
+     if packed_qkvz is None or packed_ba is None:
+         return False
+     valid_shapes = (
+-        x.shape[1] == 2560
+-        and packed_qkvz.shape == (128, 160, 2, 32, 8)
+-        and packed_ba.shape == (1, 160, 2, 32, 8)
+-    ) or (
+-        x.shape[1] == 2048
+-        and packed_qkvz.shape == (96, 128, 2, 32, 8)
+-        and packed_ba.shape == (1, 128, 2, 32, 8)
++        (
++            x.shape[1] == 2560
++            and packed_qkvz.shape == (128, 160, 2, 32, 8)
++            and packed_ba.shape == (1, 160, 2, 32, 8)
++        )
++        or (
++            x.shape[1] == 2048
++            and (
++                (
++                    packed_qkvz.shape == (96, 128, 2, 32, 8)
++                    and packed_ba.shape == (1, 128, 2, 32, 8)
++                )
++                or (
++                    packed_qkvz.shape == (192, 128, 2, 32, 8)
++                    and packed_ba.shape == (1, 128, 2, 32, 8)
++                )
++                or (
++                    packed_qkvz.shape == (384, 128, 2, 32, 8)
++                    and packed_ba.shape == (2, 128, 2, 32, 8)
++                )
++            )
++        )
+     )
+     return bool(
+         projection_policy().value("input_batch")
+@@ -888,7 +1000,13 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
+         # Let cuBLAS honor an explicit request for FP16 accumulation.
+         and not torch.backends.cuda.matmul.allow_fp16_accumulation
+         and x.ndim == 2
+-        and 2 <= x.shape[0] <= max_rows
++        and (
++            1
++            if (x.shape[1] == 2048 and packed_qkvz.shape[0] == 384)
++            else 2
++        )
++        <= x.shape[0]
++        <= max_rows
+         and valid_shapes
+         and x.is_cuda
+         and x.dtype == torch.float16
+@@ -910,13 +1028,21 @@ def _can_use_packed_qsa_input(x, packed_qkv, packed_idx) -> bool:
+     if packed_qkv is None or packed_idx is None:
+         return False
+     valid_shapes = (
+-        x.shape[1] == 2560
+-        and packed_qkv.shape == (112, 160, 2, 32, 8)
+-        and packed_idx.shape == (20, 160, 2, 32, 8)
+-    ) or (
+-        x.shape[1] == 2048
+-        and packed_qkv.shape == (80, 128, 2, 32, 8)
+-        and packed_idx.shape == (20, 128, 2, 32, 8)
++        (
++            x.shape[1] == 2560
++            and packed_qkv.shape == (112, 160, 2, 32, 8)
++            and packed_idx.shape == (20, 160, 2, 32, 8)
++        )
++        or (
++            x.shape[1] == 2048
++            and packed_idx.shape == (20, 128, 2, 32, 8)
++            and packed_qkv.shape
++            in (
++                (80, 128, 2, 32, 8),
++                (144, 128, 2, 32, 8),
++                (288, 128, 2, 32, 8),
++            )
++        )
+     )
+     return bool(
+         layer_policy().batch_fastpath
+@@ -924,7 +1050,13 @@ def _can_use_packed_qsa_input(x, packed_qkv, packed_idx) -> bool:
+         and not torch.backends.cuda.matmul.allow_fp16_accumulation
+         and hasattr(torch.ops._C, "qwen38_qsa_input_batch_sm70_out")
+         and x.ndim == 2
+-        and 2 <= x.shape[0] <= max_rows
++        and (
++            1
++            if (x.shape[1] == 2048 and packed_qkv.shape[0] == 288)
++            else 2
++        )
++        <= x.shape[0]
++        <= max_rows
+         and valid_shapes
+         and x.is_cuda
+         and x.dtype == torch.float16
+@@ -948,9 +1080,15 @@ def _qwen38_sm70_fp16_gdn_input(
+     packed_qkvz: torch.Tensor | None = None,
+     packed_ba: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+-    heads = ba_weight.shape[0] // 2
++    if qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_ba is not None:
++        qkvz_n = packed_qkvz.shape[0] * 32
++        ba_n = packed_ba.shape[0] * 32
++    else:
++        qkvz_n = qkvz_weight.shape[0]
++        ba_n = ba_weight.shape[0]
++    heads = ba_n // 2
+     z_width = heads * 128
+-    qkv_width = qkvz_weight.shape[0] - z_width
++    qkv_width = qkvz_n - z_width
+     if (
+         packed_qkvz is not None
+         and packed_ba is not None
+@@ -1021,9 +1159,15 @@ def _qwen38_sm70_fp16_gdn_input(
+         logger.info_once("SM70 Qwen3.8 checkpoint-FP16 batched GDN input enabled.")
+         return qkv, z, b, a
+     m1_pair_ok = (
+-        qkvz_weight.shape == (4096, 2560) and ba_weight.shape == (24, 2560)
+-    ) or (qkvz_weight.shape == (3072, 2048) and ba_weight.shape == (16, 2048))
++        (qkvz_weight.shape == (4096, 2560) and ba_weight.shape == (24, 2560))
++        or (qkvz_weight.shape == (3072, 2048) and ba_weight.shape == (16, 2048))
++        or (qkvz_weight.shape == (6144, 2048) and ba_weight.shape == (32, 2048))
++        or (qkvz_weight.shape == (12288, 2048) and ba_weight.shape == (64, 2048))
++    )
+     if not (m1_pair_ok and _runtime_ok(x, qkvz_weight) and _runtime_ok(x, ba_weight)):
++        if qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_ba is not None:
++            qkvz_weight = _unpack_packed_weight(packed_qkvz, 0, qkvz_n)
++            ba_weight = _unpack_packed_weight(packed_ba, 0, ba_n)
+         qkvz = torch.nn.functional.linear(x, qkvz_weight)
+         ba = torch.nn.functional.linear(x, ba_weight)
+         if _can_fuse_gdn_projection_split(qkvz, ba):
+@@ -1066,11 +1210,16 @@ def _qwen38_sm70_fp16_gdn_input_fake(
+     packed_qkvz: torch.Tensor | None = None,
+     packed_ba: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+-    del packed_qkvz, packed_ba
+     batch_shape = x.shape[:-1]
+-    heads = ba_weight.shape[0] // 2
++    if qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_ba is not None:
++        qkvz_n = packed_qkvz.shape[0] * 32
++        ba_n = packed_ba.shape[0] * 32
++    else:
++        qkvz_n = qkvz_weight.shape[0]
++        ba_n = ba_weight.shape[0]
++    heads = ba_n // 2
+     z_width = heads * 128
+-    qkv_width = qkvz_weight.shape[0] - z_width
++    qkv_width = qkvz_n - z_width
+     return (
+         x.new_empty((*batch_shape, qkv_width)),
+         x.new_empty((*batch_shape, z_width)),
+@@ -1094,8 +1243,12 @@ def _qwen38_sm70_fp16_qsa_input(
+     packed_idx: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     batch_shape = x.shape[:-1]
+-    qkv_width = qkv_weight.shape[0]
+-    idx_width = idx_weight.shape[0]
++    if qkv_weight.numel() == 0 and packed_qkv is not None and packed_idx is not None:
++        qkv_width = packed_qkv.shape[0] * 32
++        idx_width = packed_idx.shape[0] * 32
++    else:
++        qkv_width = qkv_weight.shape[0]
++        idx_width = idx_weight.shape[0]
+     x2 = x.reshape(-1, x.shape[-1]) if x.ndim != 2 else x
+     if (
+         packed_qkv is not None
+@@ -1169,8 +1322,11 @@ def _qwen38_sm70_fp16_qsa_input(
+             *batch_shape, idx_width
+         )
+     m1_pair_ok = (
+-        qkv_weight.shape == (3584, 2560) and idx_weight.shape == (640, 2560)
+-    ) or (qkv_weight.shape == (2560, 2048) and idx_weight.shape == (640, 2048))
++        (qkv_weight.shape == (3584, 2560) and idx_weight.shape == (640, 2560))
++        or (qkv_weight.shape == (2560, 2048) and idx_weight.shape == (640, 2048))
++        or (qkv_weight.shape == (4608, 2048) and idx_weight.shape == (640, 2048))
++        or (qkv_weight.shape == (9216, 2048) and idx_weight.shape == (640, 2048))
++    )
+     if m1_pair_ok and _runtime_ok(x2, qkv_weight) and _runtime_ok(x2, idx_weight):
+         qkv = x2.new_empty((1, qkv_width))
+         idx_qk = x2.new_empty((1, idx_width))
+@@ -1189,6 +1345,9 @@ def _qwen38_sm70_fp16_qsa_input(
+         return qkv.reshape(*batch_shape, qkv_width), idx_qk.reshape(
+             *batch_shape, idx_width
+         )
++    if qkv_weight.numel() == 0 and packed_qkv is not None and packed_idx is not None:
++        qkv_weight = _unpack_packed_weight(packed_qkv, 0, qkv_width)
++        idx_weight = _unpack_packed_weight(packed_idx, 0, idx_width)
+     return (
+         torch.nn.functional.linear(x, qkv_weight),
+         torch.nn.functional.linear(x, idx_weight),
+@@ -1202,11 +1361,16 @@ def _qwen38_sm70_fp16_qsa_input_fake(
+     packed_qkv: torch.Tensor | None = None,
+     packed_idx: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+-    del packed_qkv, packed_idx
+     batch_shape = x.shape[:-1]
++    if qkv_weight.numel() == 0 and packed_qkv is not None and packed_idx is not None:
++        qkv_width = packed_qkv.shape[0] * 32
++        idx_width = packed_idx.shape[0] * 32
++    else:
++        qkv_width = qkv_weight.shape[0]
++        idx_width = idx_weight.shape[0]
+     return (
+-        x.new_empty((*batch_shape, qkv_weight.shape[0])),
+-        x.new_empty((*batch_shape, idx_weight.shape[0])),
++        x.new_empty((*batch_shape, qkv_width)),
++        x.new_empty((*batch_shape, idx_width)),
+     )
+ 
+ 
+@@ -1277,11 +1441,66 @@ def _mtp_batch_packing_allowed(layer: nn.Module, role: str) -> bool:
+     return reason is None
+ 
+ 
++def _release_raw_weight_for_packed(
++    layer: nn.Module, attr: str, kind: int, orig_n: int
++) -> None:
++    weight = layer.weight
++    dev_idx = weight.device.index or 0
++    old_ptr = int(weight.data_ptr())
++    if kind == 0:
++        from vllm import _sm70_flashnext_prefill_ops as fn_ops
++
++        for k in [
++            k
++            for k in fn_ops._PACKED_QSA_4224
++            if k[0] == dev_idx and (k[1] == old_ptr or k[2] == old_ptr)
++        ]:
++            fn_ops._PACKED_QSA_4224.pop(k, None)
++        if hasattr(layer, "_fn_packed_4224"):
++            layer._fn_packed_4224 = False
++        for k in [
++            k
++            for k in fn_ops._PACKED_SHARED_GATE_UP
++            if k[0] == dev_idx and k[1] == old_ptr
++        ]:
++            fn_ops._PACKED_SHARED_GATE_UP.pop(k, None)
++        eg_ref = getattr(layer, "_sm70_shared_expert_gate_ref", None)
++        if eg_ref is not None:
++            eg_proj = eg_ref()
++            gt_w = getattr(eg_proj, "weight", None) if eg_proj is not None else None
++            if isinstance(gt_w, torch.Tensor) and gt_w.is_cuda:
++                eg_proj.register_parameter(
++                    "weight", nn.Parameter(gt_w.detach().clone(), requires_grad=False)
++                )
++                if hasattr(eg_proj, "_sm70_dense_state"):
++                    del eg_proj._sm70_dense_state
++                    eg_qm = getattr(eg_proj, "quant_method", None)
++                    if eg_qm is not None:
++                        eg_qm.process_weights_after_loading(eg_proj)
++    layer._sm70_packed_attr = attr
++    layer._sm70_packed_kind = kind
++    layer._sm70_orig_weight_n = orig_n
++    layer.register_parameter(
++        "weight", nn.Parameter(weight.new_empty((0,)), requires_grad=False)
++    )
++    if hasattr(layer, "_sm70_dense_state"):
++        del layer._sm70_dense_state
++
++
+ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+     """Prepare admitted FP16 projections; use row GEMV for single tokens."""
+ 
+     def process_weights_after_loading(self, layer: nn.Module) -> None:
+         super().process_weights_after_loading(layer)
++        from vllm.distributed.parallel_state import (
++            get_tensor_model_parallel_world_size,
++            model_parallel_is_initialized,
++        )
++
++        tp1 = bool(
++            model_parallel_is_initialized()
++            and get_tensor_model_parallel_world_size() == 1
++        )
+         if (
+             getattr(layer, "_sm70_qwen38_dense_batch", False)
+             and layer.weight.is_cuda
+@@ -1312,10 +1531,25 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+                     .contiguous(),
+                     persistent=False,
+                 )
+-        if getattr(layer, "_sm70_qwen38_hc_batch_role", None) is not None:
++                if tp1 and tuple(weight.shape) == (1024, 2048):
++                    _release_raw_weight_for_packed(
++                        layer, "_sm70_mtp_shared_packed", 0, 1024
++                    )
++        hc_role = getattr(layer, "_sm70_qwen38_hc_batch_role", None)
++        if hc_role is not None:
+             from .sm70_fp16_hc import _prepare_hc_batch_weight
+ 
+             _prepare_hc_batch_weight(layer)
++            hc_packed = getattr(layer, "_sm70_qwen38_hc_batch_packed", None)
++            if tp1 and hc_packed is not None:
++                if hc_role == "down" and tuple(hc_packed.shape) == (9, 512, 2, 32, 8):
++                    _release_raw_weight_for_packed(
++                        layer, "_sm70_qwen38_hc_batch_packed", 1, 272
++                    )
++                elif hc_role == "up" and tuple(hc_packed.shape) == (256, 16, 2, 4, 8, 8):
++                    _release_raw_weight_for_packed(
++                        layer, "_sm70_qwen38_hc_batch_packed", 2, 8192
++                    )
+         if getattr(
+             layer, "_sm70_mtp_prepare_router_batch", False
+         ) and _mtp_batch_packing_allowed(layer, "router"):
+@@ -1324,11 +1558,14 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+                 if not hasattr(torch.ops._C, "qwen38_router_batch_sm70_out"):
+                     raise RuntimeError("Rebuild the SM70 extension for batch router")
+                 config = get_current_vllm_config_or_none()
+-                storage = (
+-                    config.kernel_config.sm70_router_weight_storage
+-                    if config is not None
+-                    else "dual"
+-                )
++                if tp1 and weight.is_contiguous():
++                    storage = "row_major"
++                else:
++                    storage = (
++                        config.kernel_config.sm70_router_weight_storage
++                        if config is not None
++                        else "dual"
++                    )
+                 layer.register_buffer(
+                     "_sm70_mtp_router_packed",
+                     _router_batch_storage(weight, storage),
+@@ -1341,11 +1578,16 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+                 and weight.dtype == torch.float16
+                 and hasattr(torch.ops._C, "qwen38_qsa_input_batch_sm70_out")
+             ):
++                orig_n = int(weight.shape[0])
+                 layer.register_buffer(
+                     "_sm70_qwen38_qsa_packed",
+                     _pack_qsa_input_weight(weight),
+                     persistent=False,
+                 )
++                if tp1 and tuple(weight.shape) in ((9216, 2048), (640, 2048)):
++                    _release_raw_weight_for_packed(
++                        layer, "_sm70_qwen38_qsa_packed", 0, orig_n
++                    )
+         if not getattr(layer, "_sm70_qwen38_prepare_gdn_batch", False):
+             return
+         weight = layer.weight
+@@ -1353,9 +1595,14 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+             return  # The PLE-only/meta loader never executes this GPU route.
+         if not hasattr(torch.ops._C, "qwen38_gdn_input_batch_sm70_out"):
+             raise RuntimeError("Rebuild the SM70 extension for batched GDN input")
++        orig_n = int(weight.shape[0])
+         layer.register_buffer(
+             "_sm70_qwen38_gdn_packed", _pack_gdn_input_weight(weight), persistent=False
+         )
++        if tp1 and tuple(weight.shape) in ((12288, 2048), (64, 2048)):
++            _release_raw_weight_for_packed(
++                layer, "_sm70_qwen38_gdn_packed", 0, orig_n
++            )
+ 
+     def apply(
+         self,
+@@ -1363,6 +1610,15 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if layer.weight.numel() == 0 and hasattr(layer, "_sm70_packed_attr"):
++            packed = getattr(layer, layer._sm70_packed_attr)
++            return torch.ops.vllm.qwen38_sm70_packed_linear(
++                x,
++                packed,
++                layer._sm70_packed_kind,
++                layer._sm70_orig_weight_n,
++                bias,
++            )
+         # The first dynamic compile sees prefill (M > 1). Keep the M=1
+         # decision inside the opaque op so decode does not inherit a baked-in
+         # prefill branch.
+@@ -1418,6 +1674,10 @@ def enable_qwen38_sm70_fp16_gemv(
+     module: nn.Module, dtype: torch.dtype, vllm_config=None
+ ) -> None:
+     """Replace admitted unquantized methods before checkpoint loading."""
++    from vllm.model_executor.layers.ple_offload_layer import is_offload_process
++
++    if is_offload_process():
++        return
+     capability_ok = current_platform.is_device_capability((7, 0))
+     contract_ok = _exact_runtime_contract(vllm_config)
+     if capability_ok and contract_ok and dtype == torch.float16:
+@@ -1446,6 +1706,11 @@ def enable_qwen38_sm70_fp16_gemv(
+         )
+         return
+ 
++    for mod in module.modules():
++        gu_proj = getattr(mod, "gate_up_proj", None)
++        eg_proj = getattr(mod, "expert_gate", None)
++        if gu_proj is not None and eg_proj is not None:
++            gu_proj._sm70_shared_expert_gate_ref = weakref.ref(eg_proj)
+     replaced = 0
+     batch_allowed = bool(
+         layer_policy().batch_fastpath and _batch_runtime_contract(vllm_config)
+@@ -1468,7 +1733,7 @@ def enable_qwen38_sm70_fp16_gemv(
+ 
+             shared_batch = (
+                 prefix.endswith(_SHARED_UP_SUFFIX)
+-                and shape in ((320, 2560), (256, 2048))
++                and shape in ((320, 2560), (256, 2048), (512, 2048), (1024, 2048))
+                 and _mtp_batch_runtime_contract(vllm_config)
+             )
+         hcx_shared_pack = (
+@@ -1520,6 +1785,14 @@ def enable_qwen38_sm70_fp16_gemv(
+                         qkvz_weight.shape == (3072, 2048)
+                         and ba_weight.shape == (16, 2048)
+                     )
++                    or (
++                        qkvz_weight.shape == (6144, 2048)
++                        and ba_weight.shape == (32, 2048)
++                    )
++                    or (
++                        qkvz_weight.shape == (12288, 2048)
++                        and ba_weight.shape == (64, 2048)
++                    )
+                 )
+             )
+             if not (
+@@ -1574,6 +1847,14 @@ def enable_qwen38_sm70_fp16_gemv(
+                         qkv_weight.shape == (2560, 2048)
+                         and idx_weight.shape == (640, 2048)
+                     )
++                    or (
++                        qkv_weight.shape == (4608, 2048)
++                        and idx_weight.shape == (640, 2048)
++                    )
++                    or (
++                        qkv_weight.shape == (9216, 2048)
++                        and idx_weight.shape == (640, 2048)
++                    )
+                 )
+             )
+             if not (
+@@ -1634,6 +1915,7 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
+     if (
+         not current_platform.is_device_capability(70)
+         or envs.VLLM_BATCH_INVARIANT
++        or not bool(layer_policy().value("online_qpn8"))
+         or getattr(vllm_config.kernel_config.sm70_fp8, "qpn8", None) is False
+         or not hasattr(torch.ops._C, "fp8_qpn8_prepare_sm70")
+         or not hasattr(torch.ops._C, "fp8_qpn8_dispatch_ba_split_sm70_out")
+diff --git a/vllm/models/qwen4_exp/nvidia/sm70_fp16_hc.py b/vllm/models/qwen4_exp/nvidia/sm70_fp16_hc.py
+index 64e137e..29f8885 100644
+--- a/vllm/models/qwen4_exp/nvidia/sm70_fp16_hc.py
++++ b/vllm/models/qwen4_exp/nvidia/sm70_fp16_hc.py
+@@ -30,6 +30,16 @@ _HC_COUNT = 4
+ _HC_DIM = 2560
+ _HC_RANK = 320
+ _HC_HIDDEN = _HC_COUNT * _HC_DIM
++_HC_SHAPES = ((2560, 320), (2048, 256))
++
++
++def _hc_dims_for(hc_hidden: int, rank: int) -> tuple[int, int, int] | None:
++    if hc_hidden % _HC_COUNT != 0:
++        return None
++    hc_dim = hc_hidden // _HC_COUNT
++    if (hc_dim, rank) in _HC_SHAPES:
++        return hc_dim, rank, hc_hidden
++    return None
+ 
+ 
+ def _mtp_batch_runtime_contract(vllm_config=None) -> bool:
+@@ -60,7 +70,9 @@ def _pack_hc_batch_weight(
+         copy_rows = 72 if is_h2048 else 88
+         if rank is None:
+             if is_h2048:
+-                raise ValueError("Replicated HC batch pack only supports hidden=2560")
++                padded = weight.new_zeros((288, 8192))
++                padded[:272].copy_(weight)
++                return padded.reshape(9, 32, 512, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
+             padded = weight.new_zeros((352, 10240))
+             padded[:336].copy_(weight)
+             return padded.reshape(11, 32, 640, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
+@@ -97,16 +109,17 @@ def _prepare_hc_batch_weight(layer: nn.Module) -> None:
+         return
+     if not ops.supports_sm70_qwen38_hc_batch():
+         raise RuntimeError("Rebuild the SM70 extension for batched HC")
+-    hc_ll = getattr(get_tp_group().device_communicator, "hc_ll_comm", None)
+-    rank: int | None = get_tp_group().rank_in_group
+-    ll_admitted = hc_ll is not None and hc_ll.status["enabled"]
++    tp_group = get_tp_group()
++    tp4 = tp_group.world_size == 4
++    hc_ll = getattr(tp_group.device_communicator, "hc_ll_comm", None)
++    rank: int | None = tp_group.rank_in_group
++    ll_admitted = tp4 and hc_ll is not None and hc_ll.status["enabled"]
+     if ll_admitted:
+         assert hc_ll is not None
+         rank = hc_ll.logical_rank
+-    ca = getattr(get_tp_group().device_communicator, "ca_comm", None)
++    ca = getattr(tp_group.device_communicator, "ca_comm", None)
+     if (
+-        not ll_admitted
+-        and not (ca is not None and not ca.disabled and ca.fully_connected)
++        (not tp4 or (not ll_admitted and not (ca is not None and not ca.disabled and ca.fully_connected)))
+         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+         and ops.supports_sm70_qwen38_hc_replicated()
+     ):
+@@ -152,23 +165,35 @@ def _batch_runtime_ok(x, packed_down, packed_up, concurrent_batch=False) -> bool
+ 
+ 
+ def _replicated_runtime_ok(x, down, up, concurrent_batch):
+-    return bool(
++    if not (
+         concurrent_batch
+         and layer_policy().batch_fastpath
+         and not envs.VLLM_BATCH_INVARIANT
+         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+         and not torch.backends.cuda.matmul.allow_fp16_accumulation
+         and x.ndim == 2
+-        and (2 <= x.shape[0] <= 16 or x.shape[0] == 20)
+-        and x.shape[1] == _HC_HIDDEN
+         and x.is_cuda
+         and x.dtype == torch.float16
+         and x.is_contiguous()
+         and x.data_ptr() % 16 == 0
+         and down is not None
+         and up is not None
++    ):
++        return False
++    m = x.shape[0]
++    shapes_ok = (
++        x.shape[1] == 10240
++        and (2 <= m <= 16 or m == 20)
+         and down.shape == (11, 640, 2, 32, 8)
+         and up.shape == (320, 20, 2, 4, 8, 8)
++    ) or (
++        x.shape[1] == 8192
++        and 1 <= m <= 64
++        and down.shape == (9, 512, 2, 32, 8)
++        and up.shape == (256, 16, 2, 4, 8, 8)
++    )
++    return bool(
++        shapes_ok
+         and all(
+             w.device == x.device
+             and w.dtype == x.dtype
+@@ -410,11 +435,20 @@ def _qwen38_hc_up_gate_mix_row4_kernel(
+ def _runtime_ok(
+     x: torch.Tensor, down_weight: torch.Tensor, up_weight: torch.Tensor
+ ) -> bool:
++    dims = (
++        _hc_dims_for(int(up_weight.shape[0]), int(up_weight.shape[1]))
++        if up_weight.ndim == 2
++        else None
++    )
++    if dims is None:
++        return False
++    _, hc_rank, hc_hidden = dims
++    pad = (-(hc_rank + _HC_COUNT)) % 16
+     return bool(
+         x.ndim == 2
+-        and x.shape == (1, _HC_HIDDEN)
+-        and down_weight.shape == (_HC_RANK + _HC_COUNT + 12, _HC_HIDDEN)
+-        and up_weight.shape == (_HC_HIDDEN, _HC_RANK)
++        and x.shape == (1, hc_hidden)
++        and down_weight.shape == (hc_rank + _HC_COUNT + pad, hc_hidden)
++        and up_weight.shape == (hc_hidden, hc_rank)
+         and x.dtype == torch.float16
+         and down_weight.dtype == torch.float16
+         and up_weight.dtype == torch.float16
+@@ -472,8 +506,12 @@ def _qwen38_sm70_fp16_fused_hc(
+ 
+         if ops.supports_sm70_qwen38_hc_replicated():
+             m = x.shape[0]
+-            partials = x.new_empty((20, m, 352), dtype=torch.float32)
+-            lora, block, injection = (x.new_empty((m, n)) for n in (320, 2560, 4))
++            if x.shape[1] == 8192:
++                partials = x.new_empty((16, m, 288), dtype=torch.float32)
++                lora, block, injection = (x.new_empty((m, n)) for n in (256, 2048, 4))
++            else:
++                partials = x.new_empty((20, m, 352), dtype=torch.float32)
++                lora, block, injection = (x.new_empty((m, n)) for n in (320, 2560, 4))
+             ops.sm70_qwen38_hc_replicated(
+                 x, packed_down, packed_up, partials, lora, block, injection
+             )
+@@ -544,16 +582,47 @@ def _qwen38_sm70_fp16_fused_hc(
+                 "SM70 TP4 local batch HC unavailable: packaged local operators "
+                 "missing; retaining dense HC projections."
+             )
++    if up_weight.ndim == 2:
++        dims = _hc_dims_for(int(up_weight.shape[0]), int(up_weight.shape[1]))
++    elif (
++        up_weight.numel() == 0
++        and packed_up is not None
++        and tuple(packed_up.shape) == (256, 16, 2, 4, 8, 8)
++    ):
++        dims = (2048, 256, 8192)
++    else:
++        dims = None
++    hc_dim, hc_rank, hc_hidden = dims if dims is not None else (_HC_DIM, _HC_RANK, _HC_HIDDEN)
+     if not _runtime_ok(x, down_weight, up_weight):
+         # Preserve the ordinary projection and FP16 materialization boundaries
+         # for prefill and any unsupported runtime shape. This fallback lives
+         # inside the opaque op so a prefill-first dynamic compile cannot bake
+         # the M > 1 decision into subsequent decode graphs.
++        if (
++            down_weight.numel() == 0
++            and up_weight.numel() == 0
++            and packed_down is not None
++            and packed_up is not None
++            and tuple(packed_down.shape) == (9, 512, 2, 32, 8)
++            and tuple(packed_up.shape) == (256, 16, 2, 4, 8, 8)
++        ):
++            down_weight = (
++                packed_down.detach()
++                .permute(0, 3, 1, 2, 4)
++                .contiguous()
++                .reshape(288, 8192)[:272]
++            )
++            up_weight = (
++                packed_up.detach()
++                .permute(3, 0, 4, 1, 2, 5)
++                .contiguous()
++                .reshape(8192, 256)
++            )
+         down_and_injection = torch.nn.functional.linear(x, down_weight)
+         lora = torch.ops.vllm.qwen4_exp_hc_silu(
+-            down_and_injection[..., :_HC_RANK], _HC_COUNT
++            down_and_injection[..., :hc_rank], _HC_COUNT
+         )
+-        injection = down_and_injection[..., _HC_RANK : _HC_RANK + _HC_COUNT]
++        injection = down_and_injection[..., hc_rank : hc_rank + _HC_COUNT]
+         gate = torch.nn.functional.linear(lora, up_weight)
+         block = torch.ops.vllm.qwen4_exp_hc_gate_mix(x, gate, _HC_COUNT)
+         return block, injection
+@@ -565,7 +634,12 @@ def _qwen38_sm70_fp16_fused_hc(
+     except (AssertionError, AttributeError, RuntimeError, ValueError):
+         custom_ar = None
+ 
+-    if custom_ar is not None and custom_ar.can_sm70_qwen38_hc_shard(x):
++    if (
++        hc_dim == _HC_DIM
++        and hc_rank == _HC_RANK
++        and custom_ar is not None
++        and custom_ar.can_sm70_qwen38_hc_shard(x)
++    ):
+         tp_rank = int(custom_ar.rank)
+         local_down = x.new_empty((1, 88))
+         gathered_down = x.new_empty((1, 336))
+@@ -633,44 +707,44 @@ def _qwen38_sm70_fp16_fused_hc(
+         )
+         return block, gathered_down[..., _HC_RANK : _HC_RANK + _HC_COUNT]
+ 
+-    lora = x.new_empty((1, _HC_RANK))
++    lora = x.new_empty((1, hc_rank))
+     injection = x.new_empty((1, _HC_COUNT))
+-    block = x.new_empty((1, _HC_DIM))
++    block = x.new_empty((1, hc_dim))
+     if reassociated_down:
+-        projected = x.new_empty((1, _HC_RANK + _HC_COUNT))
++        projected = x.new_empty((1, hc_rank + _HC_COUNT))
+         Sm70Fp16GemvSiluKernel.apply_out(
+             x,
+             down_weight,
+             projected,
+-            _HC_RANK + _HC_COUNT,
+-            _HC_RANK,
+-            suffix_start=_HC_RANK,
++            hc_rank + _HC_COUNT,
++            hc_rank,
++            suffix_start=hc_rank,
+             divisor=float(_HC_COUNT),
+         )
+-        lora, injection = projected[:, :_HC_RANK], projected[:, _HC_RANK:]
++        lora, injection = projected[:, :hc_rank], projected[:, hc_rank:]
+     else:
+-        _qwen38_hc_down_silu_inject_kernel[(_HC_RANK + _HC_COUNT,)](
++        _qwen38_hc_down_silu_inject_kernel[(hc_rank + _HC_COUNT,)](
+             x,
+             down_weight,
+             lora,
+             injection,
+-            K=_HC_HIDDEN,
++            K=hc_hidden,
+             BLOCK_K=256,
+-            RANK_VALUE=_HC_RANK,
++            RANK_VALUE=hc_rank,
+             HC_COUNT=_HC_COUNT,
+             num_warps=4,
+         )
+-    _qwen38_hc_up_gate_mix_row4_kernel[(triton.cdiv(_HC_DIM, 4),)](
++    _qwen38_hc_up_gate_mix_row4_kernel[(triton.cdiv(hc_dim, 4),)](
+         lora,
+         up_weight,
+         x,
+         block,
+-        K=_HC_RANK,
+-        HC_DIMENSION=_HC_DIM,
++        K=hc_rank,
++        HC_DIMENSION=hc_dim,
+         HC_COUNT=_HC_COUNT,
+         BLOCK_N=4,
+-        BLOCK_K=512,
+-        num_warps=8,
++        BLOCK_K=256 if hc_rank <= 256 else 512,
++        num_warps=4 if hc_rank <= 256 else 8,
+     )
+     logger.info_once("SM70 Qwen3.8 fused checkpoint-FP16 HC M=1 route enabled.")
+     return block, injection
+@@ -687,7 +761,7 @@ def _qwen38_sm70_fp16_fused_hc_fake(
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     del down_weight, up_weight, packed_down, packed_up
+     return (
+-        x.new_empty((*x.shape[:-1], _HC_DIM)),
++        x.new_empty((*x.shape[:-1], x.shape[-1] // _HC_COUNT)),
+         x.new_empty((*x.shape[:-1], _HC_COUNT)),
+     )
+ 
+@@ -722,17 +796,37 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
+         return None
+     if down_weight.dtype != torch.float16 or up_weight.dtype != torch.float16:
+         return None
+-    if down_weight.shape != (
+-        _HC_RANK + _HC_COUNT + 12,
+-        _HC_HIDDEN,
+-    ) or up_weight.shape != (_HC_HIDDEN, _HC_RANK):
+-        return None
++    packed_down = getattr(down_layer, "_sm70_qwen38_hc_batch_packed", None)
++    packed_up = getattr(up_layer, "_sm70_qwen38_hc_batch_packed", None)
++    if down_weight.numel() == 0 and up_weight.numel() == 0:
++        if not (
++            packed_down is not None
++            and packed_up is not None
++            and tuple(packed_down.shape) == (9, 512, 2, 32, 8)
++            and tuple(packed_up.shape) == (256, 16, 2, 4, 8, 8)
++        ):
++            return None
++    else:
++        dims = (
++            _hc_dims_for(int(up_weight.shape[0]), int(up_weight.shape[1]))
++            if up_weight.ndim == 2
++            else None
++        )
++        if dims is None:
++            return None
++        _, hc_rank, hc_hidden = dims
++        pad = (-(hc_rank + _HC_COUNT)) % 16
++        if down_weight.shape != (
++            hc_rank + _HC_COUNT + pad,
++            hc_hidden,
++        ) or up_weight.shape != (hc_hidden, hc_rank):
++            return None
+     return torch.ops.vllm.qwen38_sm70_fp16_fused_hc(
+         x,
+         down_weight,
+         up_weight,
+-        getattr(down_layer, "_sm70_qwen38_hc_batch_packed", None),
+-        getattr(up_layer, "_sm70_qwen38_hc_batch_packed", None),
++        packed_down,
++        packed_up,
+         getattr(down_layer, "_sm70_qwen38_hc_batch_concurrent", False),
+         getattr(down_layer, "_sm70_fp16_gemv_silu_ranges", False),
+     )
+@@ -759,9 +853,17 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine(
+         return None
+     if down_weight.dtype != torch.float16 or up_weight.dtype != torch.float16:
+         return None
+-    if down_weight.shape != (_HC_RANK, _HC_HIDDEN) or up_weight.shape != (
+-        _HC_HIDDEN,
+-        _HC_RANK,
++    dims = (
++        _hc_dims_for(int(up_weight.shape[0]), int(up_weight.shape[1]))
++        if up_weight.ndim == 2
++        else None
++    )
++    if dims is None:
++        return None
++    _, hc_rank, hc_hidden = dims
++    if down_weight.shape != (hc_rank, hc_hidden) or up_weight.shape != (
++        hc_hidden,
++        hc_rank,
+     ):
+         return None
+     return torch.ops.vllm.qwen38_sm70_fp16_fused_hc_no_combine(
+@@ -774,10 +876,17 @@ def _qwen38_sm70_fp16_fused_hc_no_combine(
+     down_weight: torch.Tensor,
+     up_weight: torch.Tensor,
+ ) -> torch.Tensor:
++    dims = (
++        _hc_dims_for(int(up_weight.shape[0]), int(up_weight.shape[1]))
++        if up_weight.ndim == 2
++        else None
++    )
+     if (
+-        not envs.VLLM_BATCH_INVARIANT
++        dims is not None
++        and not envs.VLLM_BATCH_INVARIANT
+         and x.ndim == 2
+-        and x.shape == (1, _HC_HIDDEN)
++        and x.shape == (1, dims[2])
++        and down_weight.shape == (dims[1], dims[2])
+         and x.is_cuda
+         and x.dtype == torch.float16
+         and x.is_contiguous()
+@@ -786,30 +895,31 @@ def _qwen38_sm70_fp16_fused_hc_no_combine(
+         and down_weight.is_contiguous()
+         and up_weight.is_contiguous()
+     ):
+-        lora = x.new_empty((1, _HC_RANK))
+-        block = x.new_empty((1, _HC_DIM))
+-        _qwen38_hc_down_silu_inject_kernel[(_HC_RANK,)](
++        hc_dim, hc_rank, hc_hidden = dims
++        lora = x.new_empty((1, hc_rank))
++        block = x.new_empty((1, hc_dim))
++        _qwen38_hc_down_silu_inject_kernel[(hc_rank,)](
+             x,
+             down_weight,
+             lora,
+             lora,
+-            K=_HC_HIDDEN,
++            K=hc_hidden,
+             BLOCK_K=256,
+-            RANK_VALUE=_HC_RANK,
++            RANK_VALUE=hc_rank,
+             HC_COUNT=_HC_COUNT,
+             num_warps=4,
+         )
+-        _qwen38_hc_up_gate_mix_row4_kernel[(triton.cdiv(_HC_DIM, 4),)](
++        _qwen38_hc_up_gate_mix_row4_kernel[(triton.cdiv(hc_dim, 4),)](
+             lora,
+             up_weight,
+             x,
+             block,
+-            K=_HC_RANK,
+-            HC_DIMENSION=_HC_DIM,
++            K=hc_rank,
++            HC_DIMENSION=hc_dim,
+             HC_COUNT=_HC_COUNT,
+             BLOCK_N=4,
+-            BLOCK_K=512,
+-            num_warps=8,
++            BLOCK_K=256 if hc_rank <= 256 else 512,
++            num_warps=4 if hc_rank <= 256 else 8,
+         )
+         return block
+     down = torch.nn.functional.linear(x, down_weight)
+@@ -824,7 +934,7 @@ def _qwen38_sm70_fp16_fused_hc_no_combine_fake(
+     up_weight: torch.Tensor,
+ ) -> torch.Tensor:
+     del down_weight, up_weight
+-    return x.new_empty((*x.shape[:-1], _HC_DIM))
++    return x.new_empty((*x.shape[:-1], x.shape[-1] // _HC_COUNT))
+ 
+ 
+ direct_register_custom_op(
+@@ -838,6 +948,10 @@ def enable_qwen38_sm70_fp16_fused_hc(
+     module: nn.Module, dtype: torch.dtype, vllm_config=None
+ ) -> None:
+     """Mark exact base-model HC modules for the fused M=1 route."""
++    from vllm.model_executor.layers.ple_offload_layer import is_offload_process
++
++    if is_offload_process():
++        return
+     if (
+         not layer_policy().fused_hc
+         or layer_policy().value("online_qpn8")
+@@ -852,11 +966,14 @@ def enable_qwen38_sm70_fp16_fused_hc(
+         vllm_config or get_current_vllm_config()
+     ).parallel_config.tensor_parallel_size == 4
+     for child in module.modules():
++        child_shape = (
++            getattr(child, "hidden_size", None),
++            getattr(child, "lora_rank", None),
++        )
+         if (
+             not getattr(child, "use_combine", True)
+-            and getattr(child, "lora_rank", None) == _HC_RANK
++            and child_shape in _HC_SHAPES
+             and getattr(child, "hc_count", None) == _HC_COUNT
+-            and getattr(child, "hidden_size", None) == _HC_DIM
+             and hasattr(child, "input_mix_weight_down")
+             and hasattr(child, "input_mix_weight_up")
+         ):
+@@ -864,9 +981,8 @@ def enable_qwen38_sm70_fp16_fused_hc(
+             continue
+         if not (
+             getattr(child, "use_combine", False)
+-            and getattr(child, "lora_rank", None) == _HC_RANK
++            and child_shape in _HC_SHAPES
+             and getattr(child, "hc_count", None) == _HC_COUNT
+-            and getattr(child, "hidden_size", None) == _HC_DIM
+             and hasattr(child, "input_mix_weight_down_block_inject")
+             and hasattr(child, "input_mix_weight_up")
+         ):
+@@ -895,14 +1011,29 @@ def enable_qwen38_sm70_fp16_fused_hc(
+                 or (layer_policy().hc_mtp_batch and fp32_partials)
+             )
+         )
+-        # Only HC's packed collective owns exactly four TP shards. Local router
+-        # and shared-expert kernels use the independent MTP admission above.
+-        if tp4 and (
+-            concurrent_batch
+-            or (
+-                layer_policy().hc_mtp_batch and _mtp_batch_runtime_contract(vllm_config)
++        from vllm import _custom_ops as ops
++
++        replicated_h2048 = bool(
++            not tp4
++            and child_shape == (2048, 256)
++            and layer_policy().batch_fastpath
++            and _batch_runtime_contract(vllm_config)
++            and fp32_partials
++            and ops.supports_sm70_qwen38_hc_replicated()
++        )
++        # Only HC's packed collective owns exactly four TP shards. Replicated
++        # H=2048 (TP=1/TP=2) uses single-rank FP32 MMA without TP transport.
++        if (
++            tp4
++            and child_shape == (_HC_DIM, _HC_RANK)
++            and (
++                concurrent_batch
++                or (
++                    layer_policy().hc_mtp_batch
++                    and _mtp_batch_runtime_contract(vllm_config)
++                )
+             )
+-        ):
++        ) or replicated_h2048:
+             for role, layer in (
+                 ("down", child.input_mix_weight_down_block_inject),
+                 ("up", child.input_mix_weight_up),
+@@ -912,7 +1043,9 @@ def enable_qwen38_sm70_fp16_fused_hc(
+                 if not isinstance(layer.quant_method, Qwen38SM70FP16LinearMethod):
+                     raise RuntimeError("Batched HC requires checkpoint-FP16 linears")
+                 layer._sm70_qwen38_hc_batch_role = role
+-                layer._sm70_qwen38_hc_batch_concurrent = concurrent_batch
++                layer._sm70_qwen38_hc_batch_concurrent = (
++                    True if replicated_h2048 else concurrent_batch
++                )
+         enabled_count += 1
+ 
+     if enabled_count:
+diff --git a/vllm/models/qwen4_exp/nvidia/sm70_hc_prefill_peer.py b/vllm/models/qwen4_exp/nvidia/sm70_hc_prefill_peer.py
+index 4a44e63..09a1467 100644
+--- a/vllm/models/qwen4_exp/nvidia/sm70_hc_prefill_peer.py
++++ b/vllm/models/qwen4_exp/nvidia/sm70_hc_prefill_peer.py
+@@ -25,6 +25,21 @@ from vllm.utils.torch_utils import direct_register_custom_op
+ 
+ logger = init_logger(__name__)
+ 
++
++def _load_libcudart():
++    last_err = None
++    for name in (
++        "libcudart.so",
++        "libcudart.so.12",
++        "/usr/local/cuda/lib64/libcudart.so",
++        "/usr/local/cuda-12.8/lib64/libcudart.so",
++    ):
++        try:
++            return ctypes.CDLL(name)
++        except OSError as exc:
++            last_err = exc
++    raise last_err
++
+ _MAX_ROWS = 8192
+ _PARTIAL_ABS_LIMIT = 2**-14
+ 
+@@ -225,7 +240,7 @@ class HcPrefillPeerRuntime:
+             self.pointers = CustomAllreduce.create_shared_buffer(
+                 self.total_bytes, group.cpu_group, peer_ranks={0, 1, 2, 3}
+             )
+-            ctypes.CDLL("libcudart.so").cudaMemset(
++            _load_libcudart().cudaMemset(
+                 ctypes.c_void_p(int(self.pointers[self.rank])), 0, self.total_bytes
+             )
+             sw_off = 2 * self.rs_bank_bytes
+@@ -992,13 +1007,16 @@ def prepare_hc_prefill_peer_runtime(vllm_config, device) -> None:
+     communicator = group.device_communicator
+     ca = getattr(communicator, "ca_comm", None)
+     nccl = getattr(communicator, "pynccl_comm", None)
++    hidden_size = int(vllm_config.model_config.hf_text_config.hidden_size)
+     sched_rows = int(vllm_config.scheduler_config.max_num_batched_tokens)
+     # Size RS/AG IPC banks to the configured prefill batch bound (e.g. 4096 on
+     # 32GB -> 80 MiB, 2048 on 16GB -> 40 MiB) instead of hard-flooring at 8192
+     # rows (160 MiB), saving 80-120 MiB/GPU of non-torch IPC VRAM.
+     max_rows = min(16384, max(1024, sched_rows))
+     reason = (
+-        "requires_tp4"
++        "requires_hidden_2560"
++        if hidden_size != 2560
++        else "requires_tp4"
+         if group.world_size != 4
+         else "requires_full_nvlink_mesh"
+         if ca is None or not getattr(ca, "fully_connected", False)
+@@ -1022,7 +1040,6 @@ def prepare_hc_prefill_peer_runtime(vllm_config, device) -> None:
+     if rejected is not None:
+         logger.info("HC prefill peer reduction retains original stages: %s", rejected)
+         return
+-    hidden_size = int(vllm_config.model_config.hf_text_config.hidden_size)
+     sharded_weights = vllm_config.kernel_config.hc_weight_storage == "sharded"
+     resources["hc_prefill_peer"] = HcPrefillPeerRuntime(
+         group,
+diff --git a/vllm/platforms/runtime_defaults.py b/vllm/platforms/runtime_defaults.py
+index 764e73e..7981f6b 100644
+--- a/vllm/platforms/runtime_defaults.py
++++ b/vllm/platforms/runtime_defaults.py
+@@ -542,7 +542,7 @@ def apply_runtime_policy_defaults(self):
+             phase_pure_mtp = bool(
+                 getattr(self.scheduler_config, "split_mtp_phase_pure", False)
+                 and self.speculative_config is not None
+-                and self.speculative_config.method == "mtp"
++                and self.speculative_config.method in ("mtp", "dflash", "dflash2")
+             )
+             if self.compilation_config.cudagraph_mode is None:
+                 # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget) or
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+index 5964814..c46ce22 100644
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -2156,8 +2156,19 @@ def _get_kv_cache_config_csa_linear(
+         return None
+ 
+     state_blocks = _host_kv_state_blocks(vllm_config)
++    bounded_aux_groups = (
++        tuple(
++            g
++            for g in layout.auxiliary_groups
++            if isinstance(g.kv_cache_spec, SlidingWindowSpec)
++        )
++        if state_blocks
++        else ()
++    )
+     state_groups = tuple(
+-        i for i, group in enumerate(kv_cache_groups) if group in layout.mamba_groups
++        i
++        for i, group in enumerate(kv_cache_groups)
++        if group in layout.mamba_groups or group in bounded_aux_groups
+     )
+     if state_blocks:
+         if not layout.host_main_kv_names or len(layout.host_main_kv_names) != len(
+@@ -2201,13 +2212,17 @@ def _get_kv_cache_config_csa_linear(
+             for i, group in enumerate(kv_cache_groups)
+             if i not in state_groups
+         )
+-        state_bytes = (
+-            sum(layout.owner_page_size(i) for i in range(len(layout.main_kv_owners)))
+-            * state_blocks
++        bounded_aux_page = sum(
++            len(group.layer_names) * group.kv_cache_spec.page_size_bytes
++            for group in bounded_aux_groups
+         )
+-        history_page = (
+-            layout.device_compressed_page_bytes + layout.device_auxiliary_page_bytes
++        unbounded_aux_page = layout.device_auxiliary_page_bytes - bounded_aux_page
++        state_page_bytes = (
++            sum(layout.owner_page_size(i) for i in range(len(layout.main_kv_owners)))
++            + bounded_aux_page
+         )
++        state_bytes = state_page_bytes * state_blocks
++        history_page = layout.device_compressed_page_bytes + unbounded_aux_page
+         # Reserve device VRAM that HostQSAKV allocates at bind_kv_cache() and
+         # on first prefill (_STAGES) so history_blocks never over-commits into
+         # post-KV VRAM and triggers OOM.
+@@ -2249,7 +2264,7 @@ def _get_kv_cache_config_csa_linear(
+             "history page %d B, %d active states; total %s GiB "
+             "(host_qsa_device_reserve=%s GiB, effective=%s GiB)",
+             state_blocks,
+-            sum(layout.owner_page_size(i) for i in range(len(layout.main_kv_owners))),
++            state_page_bytes,
+             history_blocks,
+             history_page,
+             active_states,
+@@ -2349,11 +2364,14 @@ def _get_kv_cache_config_csa_linear(
+     )
+     for aux_group in layout.auxiliary_groups:
+         aux_page = aux_group.kv_cache_spec.page_size_bytes
++        use_state_pool = bool(state_blocks and aux_group in bounded_aux_groups)
++        aux_blocks = state_blocks if use_state_pool else num_blocks
+         for aux_layer in aux_group.layer_names:
+             kv_cache_tensors.append(
+                 KVCacheTensor(
+-                    size=aux_page * num_blocks,
++                    size=aux_page * aux_blocks,
+                     shared_by=[aux_layer],
++                    physical_num_blocks=state_blocks if use_state_pool else None,
+                 )
+             )
+     return num_blocks, kv_cache_tensors
+@@ -2506,7 +2524,15 @@ def get_kv_cache_config_from_groups(
+         device_state_group_ids=tuple(
+             i
+             for i, group in enumerate(kv_cache_groups)
+-            if layout is not None and state_blocks and group in layout.mamba_groups
++            if layout is not None
++            and state_blocks
++            and (
++                group in layout.mamba_groups
++                or (
++                    group in layout.auxiliary_groups
++                    and isinstance(group.kv_cache_spec, SlidingWindowSpec)
++                )
++            )
+         ),
+     )
+ 

@@ -1,0 +1,25 @@
+{
+  "thinking": {
+    "ok": true,
+    "has_reasoning": true,
+    "content_tail": "## Step 1: Multiply 17 \u00d7 23\n\nBreak it apart:\n- 17 \u00d7 20 = 340\n- 17 \u00d7 3 = 51\n- 340 + 51 = **391**\n\n## Step 2: Add 19\n\n- 391 + 19 = **410**\n\n## Final answer: **410**"
+  },
+  "tool_call": {
+    "ok": true,
+    "tool_calls": [
+      {
+        "id": "chatcmpl-tool-8a543ae0a1a7148c",
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"location\": \"Austin, TX\", \"unit\": \"fahrenheit\"}"
+        }
+      }
+    ],
+    "content": ""
+  },
+  "vision": {
+    "ok": true,
+    "content": "Based on the image provided, here is the information from left to right:\n\n1.  **Red Square**\n2.  **Blue Circle**\n3.  **Green Square**\n\nThe text at the bottom left of the image reads:\n**QWEN4 V100 CODE 427**"
+  }
+}

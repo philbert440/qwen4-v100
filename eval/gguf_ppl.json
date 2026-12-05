@@ -1,0 +1,42 @@
+{
+  "IQ4_XS": {
+    "file": "Qwen4-35B-A3B-IQ4_XS.gguf",
+    "size_gb": 31.73,
+    "ppl_64chunks_c512": 7.4421,
+    "ppl_stderr": 0.15757,
+    "prompt_eval_tok_s": null,
+    "elapsed_s": 332.8
+  },
+  "Q4_K_M": {
+    "file": "Qwen4-35B-A3B-Q4_K_M.gguf",
+    "size_gb": 34.12,
+    "ppl_64chunks_c512": 7.4413,
+    "ppl_stderr": 0.15781,
+    "prompt_eval_tok_s": null,
+    "elapsed_s": 233.2
+  },
+  "Q5_K_M": {
+    "file": "Qwen4-35B-A3B-Q5_K_M.gguf",
+    "size_gb": 40.03,
+    "ppl_64chunks_c512": 7.3443,
+    "ppl_stderr": 0.15496,
+    "prompt_eval_tok_s": null,
+    "elapsed_s": 342.2
+  },
+  "Q6_K": {
+    "file": "Qwen4-35B-A3B-Q6_K.gguf",
+    "size_gb": 51.28,
+    "ppl_64chunks_c512": 7.3588,
+    "ppl_stderr": 0.15541,
+    "prompt_eval_tok_s": null,
+    "elapsed_s": 463.4
+  },
+  "Q8_0": {
+    "file": "Qwen4-35B-A3B-Q8_0.gguf",
+    "size_gb": 59.08,
+    "ppl_64chunks_c512": 7.3617,
+    "ppl_stderr": 0.1558,
+    "prompt_eval_tok_s": null,
+    "elapsed_s": 484.2
+  }
+}

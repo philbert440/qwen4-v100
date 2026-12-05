@@ -1,0 +1,107 @@
+{
+  "label": "tp4_r1_c4",
+  "concurrency": 4,
+  "temperature": 0.0,
+  "prompt_tokens": 276,
+  "completion_tokens": 1024,
+  "ttft_s": 0.4295,
+  "wall_s": 2.1352,
+  "decode_tok_s": 597.98,
+  "per_req_decode_tok_s": 169.52,
+  "spec_acceptance_rate_pct": 25.22,
+  "spec_mean_accept_length": 2.77,
+  "requests": [
+    {
+      "prompt_tokens": 69,
+      "completion_tokens": 256,
+      "ttft_s": 0.146,
+      "total_s": 2.1309,
+      "decode_s": 1.9849,
+      "decode_tok_s": 128.47
+    },
+    {
+      "prompt_tokens": 69,
+      "completion_tokens": 256,
+      "ttft_s": 0.344,
+      "total_s": 2.0466,
+      "decode_s": 1.7026,
+      "decode_tok_s": 149.77
+    },
+    {
+      "prompt_tokens": 69,
+      "completion_tokens": 256,
+      "ttft_s": 0.5413,
+      "total_s": 2.0059,
+      "decode_s": 1.4646,
+      "decode_tok_s": 174.1
+    },
+    {
+      "prompt_tokens": 69,
+      "completion_tokens": 256,
+      "ttft_s": 0.6866,
+      "total_s": 1.8163,
+      "decode_s": 1.1296,
+      "decode_tok_s": 225.73
+    }
+  ],
+  "gpu_before": [
+    {
+      "gpu": 0,
+      "temp_gpu_c": 32.0,
+      "temp_mem_c": 29.0,
+      "sm_mhz": 1530.0,
+      "power_w": 75.82
+    },
+    {
+      "gpu": 1,
+      "temp_gpu_c": 34.0,
+      "temp_mem_c": 32.0,
+      "sm_mhz": 1530.0,
+      "power_w": 68.49
+    },
+    {
+      "gpu": 2,
+      "temp_gpu_c": 34.0,
+      "temp_mem_c": 33.0,
+      "sm_mhz": 1530.0,
+      "power_w": 71.04
+    },
+    {
+      "gpu": 3,
+      "temp_gpu_c": 32.0,
+      "temp_mem_c": 29.0,
+      "sm_mhz": 1530.0,
+      "power_w": 69.96
+    }
+  ],
+  "gpu_after": [
+    {
+      "gpu": 0,
+      "temp_gpu_c": 34.0,
+      "temp_mem_c": 31.0,
+      "sm_mhz": 1530.0,
+      "power_w": 72.92
+    },
+    {
+      "gpu": 1,
+      "temp_gpu_c": 35.0,
+      "temp_mem_c": 34.0,
+      "sm_mhz": 1530.0,
+      "power_w": 69.03
+    },
+    {
+      "gpu": 2,
+      "temp_gpu_c": 35.0,
+      "temp_mem_c": 35.0,
+      "sm_mhz": 1530.0,
+      "power_w": 71.49
+    },
+    {
+      "gpu": 3,
+      "temp_gpu_c": 34.0,
+      "temp_mem_c": 30.0,
+      "sm_mhz": 1530.0,
+      "power_w": 70.46
+    }
+  ]
+}

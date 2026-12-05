@@ -1,0 +1,55 @@
+{
+  "label": "gpubox_nvfp4_tp2_base_c1",
+  "concurrency": 1,
+  "temperature": 0.0,
+  "prompt_tokens": 69,
+  "completion_tokens": 256,
+  "ttft_s": 0.3308,
+  "wall_s": 1.9521,
+  "decode_tok_s": 157.66,
+  "per_req_decode_tok_s": 157.66,
+  "spec_acceptance_rate_pct": 16.07,
+  "spec_mean_accept_length": 2.12,
+  "requests": [
+    {
+      "prompt_tokens": 69,
+      "completion_tokens": 256,
+      "ttft_s": 0.3308,
+      "total_s": 1.9482,
+      "decode_s": 1.6174,
+      "decode_tok_s": 157.66
+    }
+  ],
+  "gpu_before": [
+    {
+      "gpu": 0,
+      "temp_gpu_c": 31.0,
+      "temp_mem_c": 29.0,
+      "sm_mhz": 1530.0,
+      "power_w": 71.89
+    },
+    {
+      "gpu": 3,
+      "temp_gpu_c": 32.0,
+      "temp_mem_c": 29.0,
+      "sm_mhz": 1530.0,
+      "power_w": 69.52
+    }
+  ],
+  "gpu_after": [
+    {
+      "gpu": 0,
+      "temp_gpu_c": 33.0,
+      "temp_mem_c": 31.0,
+      "sm_mhz": 1530.0,
+      "power_w": 74.44
+    },
+    {
+      "gpu": 3,
+      "temp_gpu_c": 33.0,
+      "temp_mem_c": 31.0,
+      "sm_mhz": 1530.0,
+      "power_w": 70.01
+    }
+  ]
+}
