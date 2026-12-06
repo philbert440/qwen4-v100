@@ -1,0 +1,11 @@
+{
+  "base_url": "http://127.0.0.1:8101",
+  "model": "cyber",
+  "seq_len": 2048,
+  "stride": 512,
+  "total_tokens": 297053,
+  "scored_tokens": 297052,
+  "windows": 578,
+  "ppl": 6.6919,
+  "elapsed_s": 374.35
+}

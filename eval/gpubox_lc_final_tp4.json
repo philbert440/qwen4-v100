@@ -1,0 +1,93 @@
+{
+  "base_url": "http://127.0.0.1:8104",
+  "model": "cyber",
+  "rows": [
+    {
+      "target_tokens": 32768,
+      "al": 2.339,
+      "draft_steps": 109,
+      "steps_s": 113.96,
+      "wall_s": 5.673,
+      "prompt_tokens": 32759,
+      "completion_tokens": 256,
+      "num_sse_events": 110,
+      "ttft_s": 4.711,
+      "prefill_tok_s": 6953.65,
+      "t_tok1_to_tok2_ms": 9.13,
+      "t_last_tok_to_done_ms": 0.56,
+      "t_finish_to_done_ms": 0.56,
+      "max_inter_event_gap_ms": 11.86,
+      "first_gaps_ms": [
+        9.13,
+        8.52,
+        11.86,
+        5.6,
+        8.84,
+        8.98
+      ],
+      "steady_decode_tok_s": 264.44,
+      "decode_to_last_tok_s": 266.53,
+      "decode_e2e_tok_s": 266.37,
+      "total_s": 5.668,
+      "text_prefix": "## Station Omega Reference Code\n\n**SPEED-32768-9042**\n\n---\n\n## Technical Summary\n\nThe archival field notes span an extra"
+    },
+    {
+      "target_tokens": 524288,
+      "al": 2.222,
+      "draft_steps": 117,
+      "steps_s": 100.74,
+      "wall_s": 75.654,
+      "prompt_tokens": 524279,
+      "completion_tokens": 256,
+      "num_sse_events": 118,
+      "ttft_s": 74.478,
+      "prefill_tok_s": 7039.41,
+      "t_tok1_to_tok2_ms": 7.51,
+      "t_last_tok_to_done_ms": 0.64,
+      "t_finish_to_done_ms": 0.64,
+      "max_inter_event_gap_ms": 18.09,
+      "first_gaps_ms": [
+        7.51,
+        9.62,
+        9.83,
+        9.7,
+        9.84,
+        10.29
+      ],
+      "steady_decode_tok_s": 211.49,
+      "decode_to_last_tok_s": 219.5,
+      "decode_e2e_tok_s": 219.38,
+      "total_s": 75.64,
+      "text_prefix": "The reference code for Station Omega is **SPEED-524288-9042**.\n\n**Technical Summary**\n\nThe archival documents span an ex"
+    },
+    {
+      "target_tokens": 1048000,
+      "al": 2.246,
+      "draft_steps": 114,
+      "steps_s": 86.71,
+      "wall_s": 167.931,
+      "prompt_tokens": 1047991,
+      "completion_tokens": 256,
+      "num_sse_events": 115,
+      "ttft_s": 166.594,
+      "prefill_tok_s": 6290.69,
+      "t_tok1_to_tok2_ms": 11.4,
+      "t_last_tok_to_done_ms": 0.25,
+      "t_finish_to_done_ms": 0.25,
+      "max_inter_event_gap_ms": 70.76,
+      "first_gaps_ms": [
+        11.4,
+        10.86,
+        11.01,
+        10.94,
+        11.26,
+        11.11
+      ],
+      "steady_decode_tok_s": 184.91,
+      "decode_to_last_tok_s": 193.92,
+      "decode_e2e_tok_s": 193.88,
+      "total_s": 167.909,
+      "text_prefix": "The reference code for Station Omega is **SPEED-1048000-9042**.\n\n**Technical Summary**\n\nThe archival field notes encompa"
+    }
+  ]
+}

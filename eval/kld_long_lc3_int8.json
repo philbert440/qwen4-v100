@@ -1,0 +1,85 @@
+{
+  "label": "lc3_int8_vs_bs3072",
+  "int8_idx": "1",
+  "hier_idx": "0",
+  "by_length": {
+    "65600": {
+      "tail_all": {
+        "count": 1024,
+        "ppl_q": 9.118743,
+        "ppl_base": 9.173204,
+        "ln_ppl_ratio": -0.005955,
+        "kld_mean": 0.013034,
+        "kld_se": 0.000942,
+        "kld_median": 0.0037,
+        "kld_p95": 0.05246,
+        "kld_p99": 0.141884,
+        "kld_max": 0.399466,
+        "top1_agree_pct": 94.824,
+        "top1_agree_se_pct": 0.693,
+        "ref_top1_in_top5_pct": 99.902,
+        "top5_overlap_pct": 93.301,
+        "rms_dp_pct": 2.4042,
+        "max_abs_dp_pct": 20.0559
+      },
+      "last_64": {
+        "count": 64,
+        "ppl_q": 11.734875,
+        "ppl_base": 11.475974,
+        "ln_ppl_ratio": 0.02231,
+        "kld_mean": 0.010338,
+        "kld_se": 0.002115,
+        "kld_median": 0.005577,
+        "kld_p95": 0.02977,
+        "kld_p99": 0.075594,
+        "kld_max": 0.114993,
+        "top1_agree_pct": 95.312,
+        "top1_agree_se_pct": 2.663,
+        "ref_top1_in_top5_pct": 100.0,
+        "top5_overlap_pct": 92.5,
+        "rms_dp_pct": 1.9867,
+        "max_abs_dp_pct": 7.6052
+      }
+    },
+    "131136": {
+      "tail_all": {
+        "count": 1024,
+        "ppl_q": 5.899803,
+        "ppl_base": 5.838369,
+        "ln_ppl_ratio": 0.010468,
+        "kld_mean": 0.011578,
+        "kld_se": 0.003424,
+        "kld_median": 0.002215,
+        "kld_p95": 0.031782,
+        "kld_p99": 0.117706,
+        "kld_max": 3.429908,
+        "top1_agree_pct": 96.777,
+        "top1_agree_se_pct": 0.552,
+        "ref_top1_in_top5_pct": 99.902,
+        "top5_overlap_pct": 94.102,
+        "rms_dp_pct": 2.4638,
+        "max_abs_dp_pct": 36.8171
+      },
+      "last_64": {
+        "count": 64,
+        "ppl_q": 5.93286,
+        "ppl_base": 5.888863,
+        "ln_ppl_ratio": 0.007443,
+        "kld_mean": 0.009098,
+        "kld_se": 0.002068,
+        "kld_median": 0.003679,
+        "kld_p95": 0.033102,
+        "kld_p99": 0.087458,
+        "kld_max": 0.087533,
+        "top1_agree_pct": 96.875,
+        "top1_agree_se_pct": 2.192,
+        "ref_top1_in_top5_pct": 100.0,
+        "top5_overlap_pct": 97.5,
+        "rms_dp_pct": 2.3753,
+        "max_abs_dp_pct": 10.4229
+      }
+    }
+  },
+  "elapsed_s": 255.0,
+  "gate_passed": false
+}

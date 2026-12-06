@@ -626,6 +626,431 @@ index 5af464f..55adab4 100644
    C10_CUDA_KERNEL_LAUNCH_CHECK();
  }
  // Copy a contiguous run of authoritative host pages with the copy engine.
+diff --git a/csrc/sm70_turbomind/ops/qsa_indexer_sm70.cu b/csrc/sm70_turbomind/ops/qsa_indexer_sm70.cu
+index d2155f0..910d26f 100644
+--- a/csrc/sm70_turbomind/ops/qsa_indexer_sm70.cu
++++ b/csrc/sm70_turbomind/ops/qsa_indexer_sm70.cu
+@@ -6,6 +6,7 @@
+ // lexicographic Top-512 path for SM70 long-context decode.
+ #include <algorithm>
+ #include <cstdint>
++#include <mutex>
+ #include <ATen/cuda/CUDAContext.h>
+ #include <c10/cuda/CUDAGuard.h>
+ #include <c10/cuda/CUDAException.h>
+@@ -64,15 +65,29 @@ __device__ __forceinline__ int32_t ldcg_s32(const int32_t* p) {
+   return v;
+ }
+ 
+-template <typename Position, bool FusedHist = false>
++__device__ __forceinline__ void unpack_i8x4_to_h2x2(
++    uint32_t packed, uint32_t& h01, uint32_t& h23) {
++  const uint32_t u = packed ^ 0x80808080u;
++  const uint32_t p01 = __byte_perm(u, 0x64006400u, 0x5150);
++  const uint32_t p23 = __byte_perm(u, 0x64006400u, 0x7352);
++  const uint32_t bias_u32 = 0x64806480u;
++  const half2 bias = *reinterpret_cast<const half2*>(&bias_u32);
++  const half2 d01 = __hsub2(*reinterpret_cast<const half2*>(&p01), bias);
++  const half2 d23 = __hsub2(*reinterpret_cast<const half2*>(&p23), bias);
++  h01 = *reinterpret_cast<const uint32_t*>(&d01);
++  h23 = *reinterpret_cast<const uint32_t*>(&d23);
++}
++
++template <typename Position, bool FusedHist = false, bool Int8Cache = false>
+ __global__ void mqa_multiquery(
+     const half* __restrict__ q, const half* __restrict__ cache,
+     const int* __restrict__ table, const int* __restrict__ requests,
+     const Position* __restrict__ positions, const int* __restrict__ lengths,
+     float* __restrict__ scores, int* __restrict__ visible, int m, int columns,
+-    int pages, int page_size, int page_shift, int page_mask, int table_width,
+-    int sq0, int sq1, int sq2, int sc0, int sc1, int sc3, int st0, int st1,
+-    float divisor, int compress, uint32_t* __restrict__ ws_hist = nullptr) {
++    int pages, int page_size, int page_shift, int page_mask, uint32_t page_mul,
++    int page_div_shift, int table_width, int sq0, int sq1, int sq2, int sc0,
++    int sc1, int sc3, int st0, int st1, float divisor, int compress,
++    uint32_t* __restrict__ ws_hist = nullptr) {
+   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+   const int quad = (lane >> 2) & 3;
+   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+@@ -122,14 +137,23 @@ __global__ void mqa_multiquery(
+   table += static_cast<int64_t>(req) * st0;
+   const int qhead = quad * 8 + r;
+   const bool fast_aligned =
+-      (sc3 == 1 && sq2 == 1 && sc0 % 8 == 0 && sc1 % 8 == 0 && sq0 % 8 == 0 &&
+-       sq1 % 8 == 0 &&
+-       (reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(cache)) %
+-               16 ==
+-           0);
++      Int8Cache
++          ? (sc3 == 1 && sq2 == 1 && (page_size % 8 == 0) && sc0 % 8 == 0 &&
++             sc1 == 65 && sq0 % 8 == 0 && sq1 % 8 == 0 &&
++             (reinterpret_cast<uintptr_t>(q) |
++              reinterpret_cast<uintptr_t>(cache)) %
++                     16 ==
++                 0)
++          : (sc3 == 1 && sq2 == 1 && sc0 % 8 == 0 && sc1 % 8 == 0 &&
++             sq0 % 8 == 0 && sq1 % 8 == 0 &&
++             (reinterpret_cast<uintptr_t>(q) |
++              reinterpret_cast<uintptr_t>(cache)) %
++                     16 ==
++                 0);
+ 
+   __shared__ __align__(16) half s_q[32][136];
+   __shared__ __align__(16) half s_k[4][8][136];
++  __shared__ float s_scale[Int8Cache ? 4 : 1][Int8Cache ? 8 : 1];
+   __shared__ uint32_t s_hist[FusedHist ? 8 : 1][FusedHist ? kHistBins : 1];
+   const bool use_smem_hist = FusedHist && (ws_hist != nullptr) &&
+                              (count <= 8) && (end > kSingleCTAMaxLen);
+@@ -160,53 +184,99 @@ __global__ void mqa_multiquery(
+ 
+   const int key_sub = lane >> 2;  // 0..7
+   const int vec_sub = lane & 3;   // 0..3
+-  auto load_tile_keys = [&](int bx, uint4 kv_out[4]) {
++  auto load_tile_keys = [&](int bx, uint4* kv_out, float& scale_out) {
+     const int col_k = bx * 32 + warp * 8 + key_sub;
+     const int lp =
+-        page_shift >= 0 ? (col_k >> page_shift) : (col_k / page_size);
+-    const int po = page_shift >= 0 ? (col_k & page_mask) : (col_k % page_size);
++        page_shift >= 0
++            ? (col_k >> page_shift)
++            : static_cast<int>(__umulhi(static_cast<uint32_t>(col_k), page_mul) >>
++                               page_div_shift);
++    const int po =
++        page_shift >= 0 ? (col_k & page_mask) : (col_k - lp * page_size);
+     const int page_k =
+         (col_k < end && lp < table_width) ? __ldg(&table[lp * st1]) : -1;
+     if (col_k < end && page_k >= 0 && page_k < pages) {
+-      const half* k_ptr = cache + static_cast<int64_t>(page_k) * sc0 + po * sc1;
++      if constexpr (Int8Cache) {
++        const int8_t* page_i8 = reinterpret_cast<const int8_t*>(cache) +
++                                static_cast<int64_t>(page_k) * sc0 * 2;
++        const int8_t* k_i8_ptr = page_i8 + static_cast<int64_t>(po) * 128;
++        kv_out[0] =
++            __ldg(reinterpret_cast<const uint4*>(k_i8_ptr + vec_sub * 16));
++        kv_out[1] =
++            __ldg(reinterpret_cast<const uint4*>(k_i8_ptr + 64 + vec_sub * 16));
++        if (vec_sub == 0) {
++          const half* scale_ptr = reinterpret_cast<const half*>(
++              page_i8 + static_cast<int64_t>(page_size) * 128);
++          scale_out = __half2float(__ldg(scale_ptr + po));
++        }
++      } else {
++        const half* k_ptr =
++            cache + static_cast<int64_t>(page_k) * sc0 + po * sc1;
+ #pragma unroll
+-      for (int p4 = 0; p4 < 4; ++p4) {
+-        kv_out[p4] = __ldg(
+-            reinterpret_cast<const uint4*>(k_ptr + (p4 * 4 + vec_sub) * 8));
++        for (int p4 = 0; p4 < 4; ++p4) {
++          kv_out[p4] = __ldg(
++              reinterpret_cast<const uint4*>(k_ptr + (p4 * 4 + vec_sub) * 8));
++        }
+       }
+     } else {
+ #pragma unroll
+-      for (int p4 = 0; p4 < 4; ++p4) kv_out[p4] = make_uint4(0, 0, 0, 0);
++      for (int p = 0; p < (Int8Cache ? 2 : 4); ++p) {
++        kv_out[p] = make_uint4(0, 0, 0, 0);
++      }
++      scale_out = 0.0f;
+     }
+   };
+ 
+-  uint4 kv[4];
++  uint4 kv[Int8Cache ? 2 : 4];
++  float scale_cur = 0.0f;
+   if (fast_aligned) {
+-    load_tile_keys(blockIdx.x, kv);
++    load_tile_keys(blockIdx.x, kv, scale_cur);
+   }
+ 
+   for (int blk_x = blockIdx.x; blk_x * 32 < end; blk_x += gridDim.x) {
+     const int column_base = blk_x * 32 + warp * 8;
+     const int col = column_base + r;
+     const int col_lp =
+-        page_shift >= 0 ? (col >> page_shift) : (col / page_size);
+-    const int col_po = page_shift >= 0 ? (col & page_mask) : (col % page_size);
++        page_shift >= 0
++            ? (col >> page_shift)
++            : static_cast<int>(__umulhi(static_cast<uint32_t>(col), page_mul) >>
++                               page_div_shift);
++    const int col_po =
++        page_shift >= 0 ? (col & page_mask) : (col - col_lp * page_size);
+     const int page =
+         (col < end && col_lp < table_width) ? __ldg(&table[col_lp * st1]) : -1;
+     const bool key_valid = col < end && page >= 0 && page < pages;
+ 
+-    uint4 kv_next[4];
++    uint4 kv_next[Int8Cache ? 2 : 4];
++    float scale_next = 0.0f;
+     const int next_blk_x = blk_x + gridDim.x;
+     if (fast_aligned) {
++      if (next_blk_x * 32 < end) {
++        load_tile_keys(next_blk_x, kv_next, scale_next);
++      }
++      if constexpr (Int8Cache) {
++#pragma unroll
++        for (int p2 = 0; p2 < 2; ++p2) {
++          uint4 dst0, dst1;
++          unpack_i8x4_to_h2x2(kv[p2].x, dst0.x, dst0.y);
++          unpack_i8x4_to_h2x2(kv[p2].y, dst0.z, dst0.w);
++          unpack_i8x4_to_h2x2(kv[p2].z, dst1.x, dst1.y);
++          unpack_i8x4_to_h2x2(kv[p2].w, dst1.z, dst1.w);
++          const int dim_base = p2 * 64 + vec_sub * 16;
++          *reinterpret_cast<uint4*>(&s_k[warp][key_sub][dim_base]) = dst0;
++          *reinterpret_cast<uint4*>(&s_k[warp][key_sub][dim_base + 8]) = dst1;
++        }
++        if (vec_sub == 0) {
++          s_scale[warp][key_sub] = scale_cur;
++        }
++      } else {
+ #pragma unroll
+-      for (int p4 = 0; p4 < 4; ++p4) {
+-        *reinterpret_cast<uint4*>(&s_k[warp][key_sub][(p4 * 4 + vec_sub) * 8]) =
+-            kv[p4];
++        for (int p4 = 0; p4 < 4; ++p4) {
++          *reinterpret_cast<uint4*>(
++              &s_k[warp][key_sub][(p4 * 4 + vec_sub) * 8]) = kv[p4];
++        }
+       }
+       __syncwarp();
+-      if (next_blk_x * 32 < end) {
+-        load_tile_keys(next_blk_x, kv_next);
+-      }
+     }
+ 
+     for (int t0 = 0; t0 < count; t0 += 8) {
+@@ -237,10 +307,22 @@ __global__ void mqa_multiquery(
+ #pragma unroll
+           for (int j = 0; j < 8; ++j) {
+             if (key_valid) {
+-              const half* k =
+-                  cache + static_cast<int64_t>(page) * sc0 + col_po * sc1;
+-              av[j] = k[(g * 16 + j) * sc3];
+-              bv[j] = k[(g * 16 + 8 + j) * sc3];
++              if constexpr (Int8Cache) {
++                const int8_t* page_i8 = reinterpret_cast<const int8_t*>(cache) +
++                                        static_cast<int64_t>(page) * sc0 * 2;
++                const int8_t* k_i8 = page_i8 + static_cast<int64_t>(col_po) * 128;
++                const float k_sc = __half2float(
++                    reinterpret_cast<const half*>(
++                        page_i8 + static_cast<int64_t>(page_size) * 128)[col_po]);
++                av[j] = __float2half(static_cast<float>(k_i8[g * 16 + j]) * k_sc);
++                bv[j] =
++                    __float2half(static_cast<float>(k_i8[g * 16 + 8 + j]) * k_sc);
++              } else {
++                const half* k =
++                    cache + static_cast<int64_t>(page) * sc0 + col_po * sc1;
++                av[j] = k[(g * 16 + j) * sc3];
++                bv[j] = k[(g * 16 + 8 + j) * sc3];
++              }
+             }
+             if (qrow < tm) {
+               const half* query = qt + qrow * sq0 + (qhead % 4) * sq1;
+@@ -270,7 +352,14 @@ __global__ void mqa_multiquery(
+           const bool valid =
+               __shfl_sync(0xffffffff, static_cast<int>(key_valid), key_lane);
+           if ((lane & 2) == 0 && local < tm && column < s_row_vis[row]) {
+-            const float score_val = valid ? sum / divisor : -CUDART_INF_F;
++            float final_sum = sum;
++            if constexpr (Int8Cache) {
++              if (fast_aligned) {
++                const int key_local = k * 2 + ((lane & 16) ? 4 : 0) + (lane & 1);
++                final_sum *= s_scale[warp][key_local];
++              }
++            }
++            const float score_val = valid ? final_sum / divisor : -CUDART_INF_F;
+             scores[static_cast<int64_t>(row) * columns + column] = score_val;
+             if constexpr (FusedHist) {
+               if (ws_hist != nullptr && s_row_vis[row] > kSingleCTAMaxLen) {
+@@ -293,7 +382,10 @@ __global__ void mqa_multiquery(
+     if (fast_aligned && next_blk_x * 32 < end) {
+       __syncwarp();
+ #pragma unroll
+-      for (int p4 = 0; p4 < 4; ++p4) kv[p4] = kv_next[p4];
++      for (int p4 = 0; p4 < (Int8Cache ? 2 : 4); ++p4) kv[p4] = kv_next[p4];
++      if constexpr (Int8Cache) {
++        scale_cur = scale_next;
++      }
+     }
+   }  // persistent column tile
+ 
+@@ -875,24 +967,42 @@ __global__ __launch_bounds__(kTopKThreads) void qsa_multicta_topk_kernel(
+   }
+ }
+ 
+-inline void compute_page_shift(int page_size, int& page_shift, int& page_mask) {
++inline void compute_page_shift(int page_size, int& page_shift, int& page_mask,
++                               uint32_t& page_mul, int& page_div_shift) {
+   if (page_size > 0 && (page_size & (page_size - 1)) == 0) {
+     page_shift = __builtin_ctz(page_size);
+     page_mask = page_size - 1;
++    page_mul = 0u;
++    page_div_shift = 0;
++  } else if (page_size > 1) {
++    page_shift = -1;
++    page_mask = 0;
++    int s = 31 - __builtin_clz(static_cast<uint32_t>(page_size));
++    page_div_shift = s;
++    page_mul = static_cast<uint32_t>(
++        ((1ULL << (32 + s)) + page_size - 1ULL) /
++        static_cast<uint64_t>(page_size));
+   } else {
+     page_shift = -1;
+     page_mask = 0;
++    page_mul = 0u;
++    page_div_shift = 0;
+   }
+ }
+ 
+ template <typename KernelFunc>
+ inline void configure_max_smem_once(KernelFunc fn) {
+-  static bool configured = false;
+-  if (!configured) {
+-    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+-                         cudaSharedmemCarveoutMaxShared);
+-    configured = true;
++  static std::mutex mu;
++  static const void* configured_fns[16] = {};
++  static int num_configured = 0;
++  const void* ptr = reinterpret_cast<const void*>(fn);
++  std::lock_guard<std::mutex> lock(mu);
++  for (int i = 0; i < num_configured; ++i) {
++    if (configured_fns[i] == ptr) return;
+   }
++  cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
++                       cudaSharedmemCarveoutMaxShared);
++  if (num_configured < 16) configured_fns[num_configured++] = ptr;
+ }
+ 
+ void validate_mqa_inputs(const torch::Tensor& scores,
+@@ -908,7 +1018,8 @@ void validate_mqa_inputs(const torch::Tensor& scores,
+                   table.size(0) <= 65535,
+               "Shared-key MQA requires FP16 M1..64/H4/D128");
+   const int m = q.size(0);
+-  TORCH_CHECK(cache.dim() == 4 && cache.size(2) == 1 && cache.size(3) == 128 &&
++  TORCH_CHECK(cache.dim() == 4 && cache.size(2) == 1 &&
++                  (cache.size(3) == 128 || cache.size(3) == 65) &&
+                   cache.scalar_type() == at::kHalf &&
+                   scores.scalar_type() == at::kFloat &&
+                   scores.is_contiguous() && scores.size(0) == m &&
+@@ -941,34 +1052,37 @@ void mqa_out(torch::Tensor scores, torch::Tensor visible, torch::Tensor q,
+                       lengths, divisor, compress);
+   const int m = q.size(0), columns = scores.size(1);
+   if (!columns) return;
+-  int page_shift = -1, page_mask = 0;
+-  compute_page_shift(cache.size(1), page_shift, page_mask);
++  int page_shift = -1, page_mask = 0, page_div_shift = 0;
++  uint32_t page_mul = 0u;
++  compute_page_shift(cache.size(1), page_shift, page_mask, page_mul,
++                     page_div_shift);
+   const int nreq = static_cast<int>(table.size(0));
+   const int total_col_tiles = (columns + 31) / 32;
+   const int max_col_ctas = std::max(16, 400 / nreq);
+   const dim3 grid(std::min(total_col_tiles, max_col_ctas), nreq);
+-  if (positions.scalar_type() == at::kLong) {
+-    configure_max_smem_once(mqa_multiquery<int64_t>);
+-    mqa_multiquery<int64_t><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
++  const bool int8_cache = (cache.size(3) == 65);
++  auto launch_mqa = [&](auto pos_tag, auto i8_tag) {
++    using PosT = decltype(pos_tag);
++    constexpr bool kI8 = decltype(i8_tag)::value;
++    auto fn = mqa_multiquery<PosT, false, kI8>;
++    configure_max_smem_once(fn);
++    fn<<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+         reinterpret_cast<const half*>(q.data_ptr()),
+         reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
+-        requests.data_ptr<int>(), positions.data_ptr<int64_t>(),
++        requests.data_ptr<int>(), positions.data_ptr<PosT>(),
+         lengths.data_ptr<int>(), scores.data_ptr<float>(),
+         visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
+-        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
+-        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
+-        table.stride(0), table.stride(1), divisor, compress);
++        page_shift, page_mask, page_mul, page_div_shift, table.size(1),
++        q.stride(0), q.stride(1), q.stride(2), cache.stride(0), cache.stride(1),
++        cache.stride(3), table.stride(0), table.stride(1), divisor, compress,
++        nullptr);
++  };
++  if (positions.scalar_type() == at::kLong) {
++    if (int8_cache) launch_mqa(int64_t{}, std::true_type{});
++    else launch_mqa(int64_t{}, std::false_type{});
+   } else {
+-    configure_max_smem_once(mqa_multiquery<int32_t>);
+-    mqa_multiquery<int32_t><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+-        reinterpret_cast<const half*>(q.data_ptr()),
+-        reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
+-        requests.data_ptr<int>(), positions.data_ptr<int>(),
+-        lengths.data_ptr<int>(), scores.data_ptr<float>(),
+-        visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
+-        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
+-        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
+-        table.stride(0), table.stride(1), divisor, compress);
++    if (int8_cache) launch_mqa(int32_t{}, std::true_type{});
++    else launch_mqa(int32_t{}, std::false_type{});
+   }
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+@@ -1011,8 +1125,10 @@ void mqa_topk_out(torch::Tensor output, torch::Tensor scores,
+   }
+ 
+   auto stream = at::cuda::getCurrentCUDAStream();
+-  int page_shift = -1, page_mask = 0;
+-  compute_page_shift(cache.size(1), page_shift, page_mask);
++  int page_shift = -1, page_mask = 0, page_div_shift = 0;
++  uint32_t page_mul = 0u;
++  compute_page_shift(cache.size(1), page_shift, page_mask, page_mul,
++                     page_div_shift);
+   const int nreq = static_cast<int>(table.size(0));
+   const int total_col_tiles = (columns + 31) / 32;
+   const int max_col_ctas = std::max(16, 400 / nreq);
+@@ -1025,28 +1141,29 @@ void mqa_topk_out(torch::Tensor output, torch::Tensor scores,
+   int32_t* tie_idx_ptr = ws_tie_idx.data_ptr<int32_t>();
+   uint32_t* meta_ptr = reinterpret_cast<uint32_t*>(ws_meta.data_ptr<int32_t>());
+ 
+-  if (positions.scalar_type() == at::kLong) {
+-    configure_max_smem_once(mqa_multiquery<int64_t, true>);
+-    mqa_multiquery<int64_t, true><<<score_grid, 128, 0, stream>>>(
++  const bool int8_cache = (cache.size(3) == 65);
++  auto launch_mqa_hist = [&](auto pos_tag, auto i8_tag) {
++    using PosT = decltype(pos_tag);
++    constexpr bool kI8 = decltype(i8_tag)::value;
++    auto fn = mqa_multiquery<PosT, true, kI8>;
++    configure_max_smem_once(fn);
++    fn<<<score_grid, 128, 0, stream>>>(
+         reinterpret_cast<const half*>(q.data_ptr()),
+         reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
+-        requests.data_ptr<int>(), positions.data_ptr<int64_t>(),
++        requests.data_ptr<int>(), positions.data_ptr<PosT>(),
+         lengths.data_ptr<int>(), scores.data_ptr<float>(),
+         visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
+-        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
+-        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
+-        table.stride(0), table.stride(1), divisor, compress, hist_ptr);
++        page_shift, page_mask, page_mul, page_div_shift, table.size(1),
++        q.stride(0), q.stride(1), q.stride(2), cache.stride(0), cache.stride(1),
++        cache.stride(3), table.stride(0), table.stride(1), divisor, compress,
++        hist_ptr);
++  };
++  if (positions.scalar_type() == at::kLong) {
++    if (int8_cache) launch_mqa_hist(int64_t{}, std::true_type{});
++    else launch_mqa_hist(int64_t{}, std::false_type{});
+   } else {
+-    configure_max_smem_once(mqa_multiquery<int32_t, true>);
+-    mqa_multiquery<int32_t, true><<<score_grid, 128, 0, stream>>>(
+-        reinterpret_cast<const half*>(q.data_ptr()),
+-        reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
+-        requests.data_ptr<int>(), positions.data_ptr<int>(),
+-        lengths.data_ptr<int>(), scores.data_ptr<float>(),
+-        visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
+-        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
+-        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
+-        table.stride(0), table.stride(1), divisor, compress, hist_ptr);
++    if (int8_cache) launch_mqa_hist(int32_t{}, std::true_type{});
++    else launch_mqa_hist(int32_t{}, std::false_type{});
+   }
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ 
 diff --git a/csrc/sm70_turbomind/ops/qwen38_gdn_input_batch_sm70.cu b/csrc/sm70_turbomind/ops/qwen38_gdn_input_batch_sm70.cu
 index 22e89fd..2412c31 100644
 --- a/csrc/sm70_turbomind/ops/qwen38_gdn_input_batch_sm70.cu
@@ -1736,6 +2161,132 @@ index c946c67..078719a 100644
    const int part_start = max(start_token_idx, min_token_idx);
    const int part_end = min(start_token_idx + PARTITION_SIZE, max_token_idx + 1);
  
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+index 9e4efd3..5d670de 100644
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -107,14 +107,24 @@ def _prompt_opened_unclosed_reasoning(
+     end_id = getattr(reasoning_parser, "end_token_id", None)
+     if start_id is None or end_id is None:
+         return False
+-    last_start = -1
+-    last_end = -1
+-    for idx, tid in enumerate(prompt_token_ids):
++    # Fast tail check: chat templates place <think> / </think> at the prompt boundary.
++    tail_start = max(0, len(prompt_token_ids) - 128)
++    for idx in range(len(prompt_token_ids) - 1, tail_start - 1, -1):
++        tid = prompt_token_ids[idx]
+         if tid == start_id:
+-            last_start = idx
+-        elif tid == end_id:
+-            last_end = idx
+-    return last_start > last_end
++            return True
++        if tid == end_id:
++            return False
++    # Fallback using C-level membership check first before scanning long prompts.
++    if start_id not in prompt_token_ids:
++        return False
++    for idx in range(tail_start - 1, -1, -1):
++        tid = prompt_token_ids[idx]
++        if tid == start_id:
++            return True
++        if tid == end_id:
++            return False
++    return False
+ 
+ 
+ def _count_reasoning_tokens(
+@@ -124,17 +134,22 @@ def _count_reasoning_tokens(
+ ) -> int | None:
+     if reasoning_parser is None or token_ids_per_choice is None:
+         return None
+-    prompt_open = _prompt_opened_unclosed_reasoning(reasoning_parser, prompt_token_ids)
++    prompt_open: bool | None = None
+     end_id = getattr(reasoning_parser, "end_token_id", None)
+     counts = []
+     for ids in token_ids_per_choice:
+         if not ids:
+             continue
+         cnt = reasoning_parser.count_reasoning_tokens(ids)
+-        if cnt == 0 and prompt_open and (end_id is None or end_id not in ids):
+-            # Prompt opened reasoning (e.g. Qwen3.5/3.8 `<think>\n`) and
+-            # generation stopped before emitting `</think>` (finish=length).
+-            cnt = len(ids)
++        if cnt == 0 and (end_id is None or end_id not in ids):
++            if prompt_open is None:
++                prompt_open = _prompt_opened_unclosed_reasoning(
++                    reasoning_parser, prompt_token_ids
++                )
++            if prompt_open:
++                # Prompt opened reasoning (e.g. Qwen3.5/3.8 `<think>\n`) and
++                # generation stopped before emitting `</think>` (finish=length).
++                cnt = len(ids)
+         counts.append(cnt)
+     return sum(counts) if counts else None
+ 
+@@ -734,16 +749,8 @@ class _AssistantReasoningCache:
+         im_end_id: int | None = None,
+         nl_ids: tuple[int, ...] | None = None,
+     ) -> None:
+-        content_norm = self._extract_text(content).strip()
+-        tc_norm = self._canonical_tool_calls(tool_calls)
+-        if not content_norm and not tc_norm:
+-            return
+-        ctx = self._context_digest(prior_messages)
+-        salt_norm = cache_salt or ""
+-        ctx_key = ("ctx", salt_norm, ctx, content_norm, tc_norm)
+-        if reasoning and reasoning_ended:
+-            self._put(ctx_key, reasoning)
+-        if (
++        store_reasoning = bool(reasoning and reasoning_ended)
++        store_span = bool(
+             reasoning_ended
+             and prompt_token_ids
+             and output_token_ids
+@@ -754,7 +761,19 @@ class _AssistantReasoningCache:
+             and len(output_token_ids) <= 32768
+             and output_token_ids[-1] == im_end_id
+             and tuple(prompt_token_ids[-len(gen_suffix) :]) == gen_suffix
+-        ):
++        )
++        if not store_reasoning and not store_span:
++            return
++        content_norm = self._extract_text(content).strip()
++        tc_norm = self._canonical_tool_calls(tool_calls)
++        if not content_norm and not tc_norm:
++            return
++        ctx = self._context_digest(prior_messages)
++        salt_norm = cache_salt or ""
++        ctx_key = ("ctx", salt_norm, ctx, content_norm, tc_norm)
++        if store_reasoning and reasoning:
++            self._put(ctx_key, reasoning)
++        if store_span:
+             prefix_len = len(prompt_token_ids) - len(gen_suffix)
+             prefix_digest = self._token_digest(prompt_token_ids[:prefix_len])
+             assistant_span = tuple(gen_suffix) + tuple(output_token_ids) + tuple(nl_ids)
+@@ -2074,8 +2093,6 @@ class OpenAIServingChat(OpenAIServing):
+                     data = chunk.model_dump_json(exclude_unset=True)
+                     yield f"data: {data}\n\n"
+ 
+-            _record_stream_cache()
+-
+             reasoning_tokens = _count_reasoning_tokens(
+                 reasoning_parser,
+                 generated_ids_per_choice if reasoning_parser is not None else None,
+@@ -2156,9 +2173,10 @@ class OpenAIServingChat(OpenAIServing):
+             data = self.create_streaming_error_response(e)
+             yield f"data: {data}\n\n"
+         finally:
+-            _record_stream_cache()
+-        # Send the final done message after all response.n are finished
++            pass
++        # Send the final done message before recording cache digests.
+         yield "data: [DONE]\n\n"
++        _record_stream_cache()
+ 
+     async def chat_completion_full_generator(
+         self,
 diff --git a/vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py b/vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py
 index edf7f08..cb2052b 100644
 --- a/vllm/model_executor/layers/fused_moe/experts/skinny_sm70_moe.py
@@ -1854,14 +2405,385 @@ index def809a..42c65b9 100644
  }
  
  
+diff --git a/vllm/model_executor/layers/quantization/sm70_dflash2_fp8.py b/vllm/model_executor/layers/quantization/sm70_dflash2_fp8.py
+index 5844b53..5420fc8 100644
+--- a/vllm/model_executor/layers/quantization/sm70_dflash2_fp8.py
++++ b/vllm/model_executor/layers/quantization/sm70_dflash2_fp8.py
+@@ -1,25 +1,42 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Channel-FP8 M8 projection route for the SM70 DFlash2 decoder.
++"""Channel-FP8 / Row-group INT8 M8 projection route for the SM70 DFlash2 decoder.
+ 
+ Only the four large decoder projections are quantized. The decoder sees eight
+ query rows per drafting request, so batches of up to four requests (M=8..32 in
+-steps of eight) use the same FP8 weights a single request does. The existing
+-FP16 matrices remain available for context preparation and other row counts.
+-The FP8 layout replaces the FP16 M8 packing. Norms and the LM head are outside
+-this route.
++steps of eight) use the same QPN8 weights a single request does. On TP=2/4 the
++existing FP16 matrices remain available for context preparation and other row
++counts; on TP=1 Qwen4-35B-A3B, weights are stored in K=128 row-group INT8 QPN8
++and raw FP16 weights are released to avoid duplicate VRAM copies.
+ """
+ 
+ import torch
+ 
+ import vllm.envs as envs
+ from vllm import _sm70_ops as ops
++from vllm.distributed import (
++    get_tensor_model_parallel_world_size,
++    model_parallel_is_initialized,
++)
+ from vllm.logger import init_logger
++from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
++    prepare_row_group_int8_qpn8_weight,
++)
++from vllm.model_executor.utils import replace_parameter
+ from vllm.platforms import current_platform
+ from vllm.utils.torch_utils import direct_register_custom_op
+ 
+ logger = init_logger(__name__)
+ 
++# Each geometry was measured at M8; TP=1 Qwen4-35B-A3B shapes use single-copy
++# row-group INT8 QPN8 with FP16 weight release.
++_TP1_QWEN4_SHAPES = {
++    (2560, 2048): 16,
++    (2048, 2048): 16,
++    (12288, 2048): 16,
++    (2048, 6144): 16,
++}
++
+ _SHAPES = {
+     # Qwen3.8-27B DFlash2 (H=5120)
+     (1536, 5120): 16,
+@@ -39,8 +56,21 @@ _SHAPES = {
+     (2048, 1024): 16,
+     (6144, 2048): 16,
+     (2048, 3072): 16,
++    **_TP1_QWEN4_SHAPES,
+ }
+ 
++_DEQUANT_WORKSPACES: dict[int, torch.Tensor] = {}
++
++
++def _get_dequant_workspace(device: torch.device, numel: int) -> torch.Tensor:
++    dev_idx = int(device.index or 0)
++    ws = _DEQUANT_WORKSPACES.get(dev_idx)
++    if ws is None or ws.numel() < numel:
++        alloc = max(numel, 12288 * 2048)
++        ws = torch.empty((alloc,), dtype=torch.float16, device=device)
++        _DEQUANT_WORKSPACES[dev_idx] = ws
++    return ws
++
+ 
+ def _fp8_rows(rows: int) -> bool:
+     return 0 < rows <= 64 and rows % 8 == 0
+@@ -54,9 +84,19 @@ def _dispatch(
+     split: int,
+ ) -> torch.Tensor:
+     rows = x.shape[0]
+-    output = x.new_empty((rows, weight.shape[0]))
++    k = codes.shape[0]
++    out_n = codes.shape[1]
++    row_group_int8 = (
++        scales.dim() == 2
++        and k >= 256
++        and k % 128 == 0
++        and scales.shape[0] == k // 128
++        and scales.shape[1] == out_n
++    )
++    output = x.new_empty((rows, out_n))
+     if _fp8_rows(rows):
+-        # The M=17..32 kernels take split 12 or 16; chunk M=40..64 into <=32 rows.
++        # The M=17..32 kernels take split 12 or 16 and forbid prefetch_codes;
++        # chunk M=40..64 into <=32 rows.
+         for start in range(0, rows, 32):
+             end = min(start + 32, rows)
+             chunk_rows = end - start
+@@ -71,9 +111,14 @@ def _dispatch(
+                 True,
+                 False,
+             )
+-    else:
++    elif weight.numel() > 0:
+         # This is the same mm_out used by the old FP16 M8 dispatch fallback.
+         torch.mm(x, weight.t(), out=output)
++    else:
++        ws = _get_dequant_workspace(codes.device, k * out_n)
++        dense_w = ws[: k * out_n].view(k, out_n)
++        torch.ops._C.fp8_qpn8_dequantize_sm70_out(dense_w, codes, scales)
++        torch.mm(x, dense_w, out=output)
+     return output
+ 
+ 
+@@ -84,7 +129,8 @@ def _dispatch_fake(
+     scales: torch.Tensor,
+     split: int,
+ ) -> torch.Tensor:
+-    return x.new_empty((x.shape[0], weight.shape[0]))
++    del weight, scales, split
++    return x.new_empty((x.shape[0], codes.shape[1]))
+ 
+ 
+ direct_register_custom_op(
+@@ -115,9 +161,34 @@ def prepare_dflash2_fp8_m8(layer: torch.nn.Module) -> bool:
+         or not hasattr(torch.ops._C, "fp8_qpn8_gemm_sm70_out")
+     ):
+         return False
+-    split = _SHAPES.get(tuple(weight.shape))
++    shape = (int(weight.shape[0]), int(weight.shape[1]))
++    split = _SHAPES.get(shape)
+     if split is None:
+         return False
++    tp1 = (
++        not model_parallel_is_initialized()
++        or get_tensor_model_parallel_world_size() == 1
++    )
++    use_single_copy_int8 = (
++        tp1
++        and shape in _TP1_QWEN4_SHAPES
++        and hasattr(torch.ops._C, "fp8_qpn8_dequantize_sm70_out")
++    )
++    if use_single_copy_int8:
++        codes, packed_scales = prepare_row_group_int8_qpn8_weight(weight)
++        layer._sm70_dflash2_fp8_shape = shape
++        layer.register_buffer("_sm70_dflash2_fp8_codes", codes, persistent=False)
++        layer.register_buffer(
++            "_sm70_dflash2_fp8_scales", packed_scales, persistent=False
++        )
++        layer._sm70_dflash2_fp8_split = split
++        replace_parameter(layer, "weight", weight.new_empty((0,)))
++        logger.info_once(
++            "SM70 DFlash2 single-copy K=128 INT8 QPN8 M8 decoder projections "
++            "prepared (raw FP16 released)."
++        )
++        return True
++
+     dense = weight.float()
+     scales = dense.abs().amax(1, keepdim=True) / 448.0
+     # Zero channels retain exact zero codes. Keep the smallest nonzero FP16
+@@ -142,13 +213,31 @@ def apply_dflash2_fp8_m8(
+         or bias is not None
+         or envs.VLLM_BATCH_INVARIANT
+         or getattr(layer, "_sm70_f16_prepared", False)
+-        or x.ndim != 2
++        or layer.weight.dtype != torch.float16
+         or x.dtype != torch.float16
+-        or x.shape[1] != layer.weight.shape[1]
+         or not x.is_contiguous()
+     ):
+         return None
+-    if not torch.compiler.is_compiling() and not _fp8_rows(x.shape[0]):
++    released = layer.weight.numel() == 0
++    shape = getattr(layer, "_sm70_dflash2_fp8_shape", None)
++    expected_k = shape[1] if shape is not None else layer.weight.shape[1]
++    if x.shape[-1] != expected_k:
++        return None
++    if x.ndim != 2:
++        if not released:
++            return None
++        x_2d = x.reshape(-1, expected_k)
++        if not x_2d.is_contiguous():
++            x_2d = x_2d.contiguous()
++        out_2d = torch.ops.vllm.sm70_dflash2_fp8_m8_dispatch(
++            x_2d,
++            layer.weight,
++            codes,
++            layer._sm70_dflash2_fp8_scales,
++            layer._sm70_dflash2_fp8_split,
++        )
++        return out_2d.reshape(*x.shape[:-1], out_2d.shape[1])
++    if not torch.compiler.is_compiling() and not released and not _fp8_rows(x.shape[0]):
+         return None
+     return torch.ops.vllm.sm70_dflash2_fp8_m8_dispatch(
+         x,
+diff --git a/vllm/model_executor/models/qwen3_5_mtp_bounded_head.py b/vllm/model_executor/models/qwen3_5_mtp_bounded_head.py
+index fbd8ef6..d3d306e 100644
+--- a/vllm/model_executor/models/qwen3_5_mtp_bounded_head.py
++++ b/vllm/model_executor/models/qwen3_5_mtp_bounded_head.py
+@@ -17,6 +17,7 @@ projection before the normal global argmax. The device mask is graph-safe.
+ 
+ from __future__ import annotations
+ 
++import os
+ import weakref
+ from typing import TYPE_CHECKING
+ 
+@@ -402,7 +403,19 @@ def _masked_topk_finish(
+         tl.store(OutIds + row * KReq + out_lane, top_local_ids + Start, out_mask)
+ 
+ 
+-def _prepare_proposal(weight, native_ops):
++def _draft_hot_vocab_count(vocab: int, start: int, num_pad: int) -> int:
++    try:
++        n = int(os.environ.get("VLLM_SM70_DFLASH2_DRAFT_HOT_VOCAB", "0") or 0)
++    except ValueError:
++        return 0
++    if start != 0 or num_pad != 0 or vocab != 248320:
++        return 0
++    if not (64 <= n <= 131072) or n % 32 != 0:
++        return 0
++    return n
++
++
++def _prepare_proposal(weight, native_ops, hot_ids: torch.Tensor | None = None):
+     """Compute exact QPN8 effective weights and upward-rounded coefficients.
+ 
+     Uses per-row K=128 signed INT8 QPN8 when K >= 256 and K % 128 == 0, which
+@@ -480,10 +493,17 @@ def _prepare_proposal(weight, native_ops):
+             coefficients[begin : begin + 512] = rounded
+     raw_scales = scales
+     codes, scales = native_ops.fp8_qpn8_prepare_sm70(quant, raw_scales)
++    hot_codes = None
++    hot_scales = None
++    if hot_ids is not None:
++        hot_codes, hot_scales = native_ops.fp8_qpn8_prepare_sm70(
++            quant.index_select(0, hot_ids),
++            raw_scales.index_select(0, hot_ids),
++        )
+     del quant, raw_scales
+     if weight.is_cuda:
+         torch.accelerator.empty_cache()
+-    return codes, scales, coefficients
++    return codes, scales, coefficients, hot_codes, hot_scales
+ 
+ 
+ def _proposal(
+@@ -840,14 +860,44 @@ class MTPBoundedTargetHead(nn.Module):
+             )
+         )
+         self.native_ops = NativeBindings(capture_linear_native_config("fp8").values)
+-        codes, scales, coefficients = _prepare_proposal(
+-            head.weight.detach(), self.native_ops
++        hot_n = _draft_hot_vocab_count(
++            int(head.weight.shape[0]),
++            self.start,
++            int(getattr(self.shard_indices, "num_org_vocab_padding", 0)),
++        )
++        hot_ids = None
++        if hot_n:
++            special = torch.arange(
++                248044, 248077, dtype=torch.int64, device=head.weight.device
++            )
++            hot_ids = torch.cat(
++                [
++                    torch.arange(
++                        0,
++                        hot_n - int(special.numel()),
++                        dtype=torch.int64,
++                        device=head.weight.device,
++                    ),
++                    special,
++                ]
++            )
++        codes, scales, coefficients, hot_codes, hot_scales = _prepare_proposal(
++            head.weight.detach(), self.native_ops, hot_ids=hot_ids
+         )
+         head.weight._sm70_shared_qpn8 = (codes, scales)
+         head._sm70_bounded_head_ref = weakref.ref(self)
+         self.register_buffer("codes", codes, persistent=False)
+         self.register_buffer("scales", scales, persistent=False)
+         self.register_buffer("coefficients", coefficients, persistent=False)
++        self.register_buffer("_draft_hot_codes", hot_codes, persistent=False)
++        self.register_buffer("_draft_hot_scales", hot_scales, persistent=False)
++        self.register_buffer("_draft_hot_ids", hot_ids, persistent=False)
++        if hot_codes is not None and hot_scales is not None and hot_ids is not None:
++            logger.info_once(
++                "SM70 DFlash2 draft hot-vocab prepared (%d tokens incl. 33 Qwen4 specials; %.1f MiB).",
++                hot_n,
++                (hot_codes.numel() + hot_scales.numel() * 2) / 1048576.0,
++            )
+ 
+     @property
+     def weight(self):
+@@ -962,7 +1012,32 @@ class MTPBoundedTargetHead(nn.Module):
+         from vllm.model_executor.kernels.lm_head.fp32 import indexed_fp32_logits
+         from vllm.model_executor.layers.sm70_compact_topk import compact_half_topk
+ 
+-        if rows <= 16:
++        use_hot = bool(
++            self._draft_hot_codes is not None
++            and self._draft_hot_scales is not None
++            and self._draft_hot_ids is not None
++            and rows <= 16
++            and hasattr(torch.ops._C, "sm70_compact_half_topk_ids_out")
++        )
++        eff_vocab = int(self._draft_hot_ids.shape[0]) if use_hot else vocab
++        if use_hot:
++            coarse = torch.empty(
++                (rows, eff_vocab), device=x_2d.device, dtype=torch.float16
++            )
++            self.native_ops.invoke(
++                call_native,
++                sm70_ops.fp8_qpn8_gemm_sm70_out,
++                self.native_ops.arguments,
++                coarse,
++                x_2d,
++                self._draft_hot_codes,
++                self._draft_hot_scales,
++                16,
++                2,
++                True,
++                False,
++            )
++        elif rows <= 16:
+             coarse = torch.empty((rows, vocab), device=x_2d.device, dtype=torch.float16)
+             split_k = 8 if rows <= 8 else 16
+             nacc = 1 if rows <= 8 else 2
+@@ -984,20 +1059,20 @@ class MTPBoundedTargetHead(nn.Module):
+         cand_ids = None
+         if (
+             k_req <= 24
+-            and 64 <= vocab <= 131072
++            and 64 <= eff_vocab <= 131072
+             and coarse.stride(1) == 1
+             and hasattr(torch.ops._C, "sm70_compact_half_topk_ids_out")
+         ):
+             cand_k = 32
+-            if vocab <= 65535:
++            if eff_vocab <= 65535:
+                 partial = torch.empty(
+-                    (rows, ((vocab + 1023) // 1024) * cand_k),
++                    (rows, ((eff_vocab + 1023) // 1024) * cand_k),
+                     dtype=torch.uint32,
+                     device=x_2d.device,
+                 )
+             else:
+                 partial = torch.empty(
+-                    (rows, ((vocab + 2047) // 2048) * cand_k),
++                    (rows, ((eff_vocab + 2047) // 2048) * cand_k),
+                     dtype=torch.int64,
+                     device=x_2d.device,
+                 )
+@@ -1008,6 +1083,10 @@ class MTPBoundedTargetHead(nn.Module):
+                 coarse, partial, cand_ids_i32, cand_k
+             )
+             cand_ids = cand_ids_i32.to(torch.int64)
++            if use_hot:
++                cand_ids = self._draft_hot_ids.index_select(
++                    0, cand_ids.reshape(-1)
++                ).reshape(rows, cand_k)
+         if cand_ids is None:
+             selected = compact_half_topk(coarse)
+             if selected is None:
 diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
-index 8609a93..8ba5202 100644
+index 8609a93..65f081b 100644
 --- a/vllm/model_executor/models/qwen3_dflash2.py
 +++ b/vllm/model_executor/models/qwen3_dflash2.py
 @@ -424,7 +424,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
              and vllm_config.speculative_config is not None
              and get_dflash_num_query_tokens(vllm_config.speculative_config) == 8
              and vllm_config.model_config.dtype == torch.float16
+-            and get_tensor_model_parallel_world_size() in (2, 4)
++            and get_tensor_model_parallel_world_size() in (1, 2, 4)
+             and current_platform.is_device_capability(
+                 70, device_id=torch.accelerator.current_device_index()
+             )
+@@ -467,7 +467,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
+ 
+         if (
+             self.use_sm70_bf16_emulation
 -            and get_tensor_model_parallel_world_size() in (2, 4)
 +            and get_tensor_model_parallel_world_size() in (1, 2, 4)
              and current_platform.is_device_capability(
@@ -1900,6 +2822,57 @@ index 171f9f8..b0f75be 100644
      elif cfg.parallel_config.decode_context_parallel_size not in (1, 2) or (
          cfg.parallel_config.prefill_context_parallel_size != 1
      ):
+diff --git a/vllm/models/qwen4_exp/common/qsa_cache.py b/vllm/models/qwen4_exp/common/qsa_cache.py
+index 272e6ef..82b95e3 100644
+--- a/vllm/models/qwen4_exp/common/qsa_cache.py
++++ b/vllm/models/qwen4_exp/common/qsa_cache.py
+@@ -14,6 +14,7 @@ shared by the generic cache-layout planner.
+ from __future__ import annotations
+ 
+ import math
++import os
+ from dataclasses import dataclass
+ from functools import cache
+ from typing import ClassVar
+@@ -1003,10 +1004,37 @@ class QSAKeyStateCache(_QSAStateCache):
+ 
+ 
+ class QSACompressedKeyCache(_QSAStateCache):
+-    """Normalized, group-first-RoPE 16-bit key per complete group."""
++    """Normalized, group-first-RoPE 16-bit or page-tail INT8 key per group."""
++
++    INT8_PACKED_HEAD_SIZE = 65
++
++    def __init__(self, **kwargs) -> None:
++        key_head_size = int(kwargs.pop("head_size"))
++        dtype = kwargs["dtype"]
++        cache_config = kwargs["cache_config"]
++        compress_ratio = int(kwargs.get("compress_ratio", 1))
++        use_int8 = (
++            os.environ.get("VLLM_SM70_QSA_INDEXER_INT8", "0") == "1"
++            and key_head_size == 128
++            and dtype == torch.float16
++            and (cache_config.block_size // compress_ratio) % 8 == 0
++        )
++        self.key_head_size = key_head_size
++        self.int8_compressed_cache = use_int8
++        storage_head_size = (
++            self.INT8_PACKED_HEAD_SIZE if use_int8 else key_head_size
++        )
++        super().__init__(head_size=storage_head_size, **kwargs)
+ 
+     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+         _, side_block_size, _ = qsa_dcp_block_geometry(vllm_config, self.prefix)
++        if self.int8_compressed_cache and (
++            (side_block_size // self.compress_ratio) % 8 != 0
++        ):
++            raise ValueError(
++                "Page-tail INT8 compressed QSA cache requires side_block_size // "
++                "compress_ratio divisible by 8"
++            )
+         policy = vllm_config.kernel_config
+         return MLAAttentionSpec(
+             block_size=side_block_size,
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
 index 29bf490..bfcd176 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
@@ -1965,6 +2938,619 @@ index 557d8cf..360a1a8 100644
          return False
      if (
          query.data_ptr() % 16
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/host_kv.py b/vllm/models/qwen4_exp/nvidia/ops/host_kv.py
+index 0eed83e..5bf3d81 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/host_kv.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/host_kv.py
+@@ -613,7 +613,7 @@ class HostQSAKV:
+         is_speculative_draft: bool = False,
+         resolve_rows: int = 32,
+         hot_fp8: bool = False,
+-        gpu_page_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
++        gpu_page_cache: tuple[torch.Tensor, torch.Tensor] | tuple[()] | None = None,
+     ):
+         if blocks <= 0 or page_size <= 0 or page_size % 4 or dim != 256:
+             raise ValueError("Host QSA KV requires positive page4 geometry and D256")
+@@ -765,9 +765,11 @@ class HostQSAKV:
+         self._gpu_page_pairs: torch.Tensor | None = None
+         from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+ 
++        gpu_cache_disabled = gpu_page_cache == ()
+         if (
+             not device_reference
+             and not is_speculative_draft
++            and not gpu_cache_disabled
+             and self.fp8
+             and self.dim == 256
+             and has_sm70_flashnext_prefill_ops()
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+index 5c775b5..2c26056 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -195,6 +195,7 @@ def _qsa_mqa_paged_kernel(
+     MAX_N: tl.constexpr,
+     COMPRESS_RATIO: tl.constexpr,
+     ORDERED_HEAD_SUM: tl.constexpr = False,
++    IS_INT8_PACKED: tl.constexpr = False,
+ ) -> None:
+     row = tl.program_id(0)
+     dims = tl.arange(0, BLOCK_D)
+@@ -245,15 +246,36 @@ def _qsa_mqa_paged_kernel(
+         page_valid = live & (physical_page >= 0) & (physical_page < num_pages)
+         # physical_page * block stride can overflow int32 for large caches.
+         safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
+-        keys = tl.load(
+-            k_cache_ptr
+-            + safe_physical_page[:, None] * stride_cache_block
+-            + page_offset[:, None] * stride_cache_token
+-            + dims[None, :] * stride_cache_dim,
+-            mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
+-            other=0.0,
+-            eviction_policy="evict_first",
+-        )
++        if IS_INT8_PACKED:
++            page_base_i8 = (
++                k_cache_ptr.to(tl.pointer_type(tl.int8))
++                + safe_physical_page[:, None] * (stride_cache_block * 2)
++            )
++            keys_i8 = tl.load(
++                page_base_i8 + page_offset[:, None] * HEAD_DIM + dims[None, :],
++                mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
++                other=0,
++                eviction_policy="evict_first",
++            )
++            scale_ptr = (page_base_i8 + PAGE_SIZE * HEAD_DIM).to(
++                tl.pointer_type(tl.float16)
++            )
++            k_scales = tl.load(
++                scale_ptr + page_offset[:, None],
++                mask=page_valid[:, None],
++                other=0.0,
++            ).to(tl.float32)
++            keys = (keys_i8.to(tl.float32) * k_scales).to(query.dtype)
++        else:
++            keys = tl.load(
++                k_cache_ptr
++                + safe_physical_page[:, None] * stride_cache_block
++                + page_offset[:, None] * stride_cache_token
++                + dims[None, :] * stride_cache_dim,
++                mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
++                other=0.0,
++                eviction_policy="evict_first",
++            )
+         scores = tl.dot(keys, query, out_dtype=tl.float32)
+         scores = tl.where(heads[None, :] < NUM_HEADS, tl.maximum(scores, 0.0), 0.0)
+         if ORDERED_HEAD_SUM:
+@@ -360,6 +382,54 @@ def _qsa_gather_single_request_keys_kernel(
+     tl.store(valid_ptr + column, valid, mask=column < columns)
+ 
+ 
++@triton.jit
++def _qsa_gather_single_request_keys_int8_kernel(
++    cache_ptr,
++    page_table_ptr,
++    keys_ptr,
++    valid_ptr,
++    stride_cache_block_i8,
++    stride_table_page,
++    stride_keys_row,
++    columns,
++    num_pages,
++    PAGE_SIZE: tl.constexpr,
++    PAGE_TABLE_WIDTH: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++) -> None:
++    column = tl.program_id(0)
++    dims = tl.arange(0, BLOCK_D)
++    logical_page = column // PAGE_SIZE
++    page_offset = column % PAGE_SIZE
++    physical_page = tl.load(
++        page_table_ptr + logical_page * stride_table_page,
++        mask=(column < columns) & (logical_page < PAGE_TABLE_WIDTH),
++        other=-1,
++    )
++    valid = (column < columns) & (physical_page >= 0) & (physical_page < num_pages)
++    safe_page = tl.maximum(physical_page, 0).to(tl.int64)
++    page_base_i8 = (
++        cache_ptr.to(tl.pointer_type(tl.int8)) + safe_page * stride_cache_block_i8
++    )
++    k_i8 = tl.load(
++        page_base_i8 + page_offset * HEAD_DIM + dims,
++        mask=valid & (dims < HEAD_DIM),
++        other=0,
++    )
++    scale_ptr = (page_base_i8 + PAGE_SIZE * HEAD_DIM).to(
++        tl.pointer_type(tl.float16)
++    )
++    scale = tl.load(scale_ptr + page_offset, mask=valid, other=0.0).to(tl.float32)
++    dequant = (k_i8.to(tl.float32) * scale).to(tl.float16)
++    tl.store(
++        keys_ptr + column * stride_keys_row + dims,
++        dequant,
++        mask=(column < columns) & (dims < HEAD_DIM),
++    )
++    tl.store(valid_ptr + column, valid, mask=column < columns)
++
++
+ @triton.jit
+ def _qsa_relu_headsum_visible_kernel(
+     score_ptr,
+@@ -1083,26 +1153,44 @@ def _store_qsa_rows_kernel(
+     PAGE_SIZE: tl.constexpr,
+     WIDTH: tl.constexpr,
+     BLOCK_D: tl.constexpr,
++    IS_INT8_PACKED: tl.constexpr = False,
+ ) -> None:
+     row = tl.program_id(0)
+     dims = tl.arange(0, BLOCK_D)
+     slot = tl.load(slots_ptr + row)
+     valid = (row < num_rows) & (slot >= 0) & (slot < num_blocks * PAGE_SIZE)
+-    block = tl.maximum(slot, 0) // PAGE_SIZE
++    block = tl.maximum(slot, 0).to(tl.int64) // PAGE_SIZE
+     token = tl.maximum(slot, 0) % PAGE_SIZE
+     values = tl.load(
+         rows_ptr + row * stride_rows_row + dims * stride_rows_dim,
+         mask=valid & (dims < WIDTH),
+         other=0,
+     )
+-    tl.store(
+-        cache_ptr
+-        + block * stride_cache_block
+-        + token * stride_cache_token
+-        + dims * stride_cache_dim,
+-        values,
+-        mask=valid & (dims < WIDTH),
+-    )
++    if IS_INT8_PACKED:
++        vals_f = values.to(tl.float16).to(tl.float32)
++        amax = tl.max(tl.abs(vals_f), axis=0)
++        scale_f16 = tl.maximum(amax * (1.0 / 127.0), 1.0e-6).to(tl.float16)
++        q_i8 = tl.clamp(
++            tl.extra.cuda.libdevice.rint(vals_f / scale_f16.to(tl.float32)),
++            -127.0,
++            127.0,
++        ).to(tl.int8)
++        page_base_i8 = (
++            cache_ptr.to(tl.pointer_type(tl.int8))
++            + block * (stride_cache_block * 2)
++        )
++        tl.store(page_base_i8 + token * WIDTH + dims, q_i8, mask=valid & (dims < WIDTH))
++        scale_ptr = (page_base_i8 + PAGE_SIZE * WIDTH).to(tl.pointer_type(tl.float16))
++        tl.store(scale_ptr + token, scale_f16, mask=valid)
++    else:
++        tl.store(
++            cache_ptr
++            + block * stride_cache_block
++            + token * stride_cache_token
++            + dims * stride_cache_dim,
++            values,
++            mask=valid & (dims < WIDTH),
++        )
+ 
+ 
+ @triton.jit
+@@ -1278,7 +1366,13 @@ def qsa_mqa_paged(
+         raise RuntimeError("paged QSA scoring requires CUDA and Triton")
+     if k_cache.ndim != 4 or k_cache.shape[2] != 1:
+         raise ValueError("QSA cache must be [pages, page_size, 1, head_dim]")
+-    if k_cache.shape[3] != q.shape[2]:
++    is_int8_packed = (
++        k_cache.shape[3] == 65
++        and q.shape[2] == 128
++        and k_cache.dtype == torch.float16
++        and k_cache.shape[1] % 8 == 0
++    )
++    if not is_int8_packed and k_cache.shape[3] != q.shape[2]:
+         raise ValueError("QSA query and cache dimensions must match")
+     if page_table.ndim != 2:
+         raise ValueError("QSA page table must be two-dimensional")
+@@ -1364,6 +1458,7 @@ def qsa_mqa_paged(
+         STAGES=2,
+         MAX_N=MAX_N,
+         COMPRESS_RATIO=compress_ratio,
++        IS_INT8_PACKED=is_int8_packed,
+         num_warps=2,
+     )
+     return logits, visible_blocks
+@@ -1382,7 +1477,8 @@ def _qsa_indexer_cublas_shape_supported(
+         and q.ndim == 3
+         and q.shape[1:] == (4, 128)
+         and k_cache.ndim == 4
+-        and k_cache.shape[2:] == (1, 128)
++        and k_cache.shape[2] == 1
++        and k_cache.shape[3] in (128, 65)
+         and page_table.ndim == 2
+         and page_table.shape[0] == 1
+     )
+@@ -1448,34 +1544,89 @@ def _qsa_visible_blocks(
+     return visible
+ 
+ 
++_QSA_PREFILL_WS: dict[int, dict[str, torch.Tensor]] = {}
++
++
++def _get_qsa_prefill_ws(device: torch.device) -> dict[str, torch.Tensor]:
++    idx = device.index or 0
++    ws = _QSA_PREFILL_WS.get(idx)
++    if ws is None:
++        ws = {}
++        _QSA_PREFILL_WS[idx] = ws
++    return ws
++
++
++def _qsa_ensure_1d(
++    ws: dict[str, torch.Tensor],
++    name: str,
++    min_elems: int,
++    dtype: torch.dtype,
++    device: torch.device,
++) -> torch.Tensor:
++    buf = ws.get(name)
++    if buf is None or buf.dtype != dtype or buf.numel() < min_elems:
++        buf = torch.empty((min_elems,), dtype=dtype, device=device)
++        ws[name] = buf
++    return buf[:min_elems]
++
++
+ def _qsa_gather_single_request_keys(
+     k_cache: torch.Tensor,
+     page_table: torch.Tensor,
+     columns: int,
++    capacity_columns: int | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+-    keys = torch.empty(
+-        (columns, k_cache.shape[3]), dtype=k_cache.dtype, device=k_cache.device
++    is_int8_packed = (
++        k_cache.shape[3] == 65
++        and k_cache.dtype == torch.float16
++        and k_cache.shape[1] % 8 == 0
+     )
+-    valid = torch.empty(columns, dtype=torch.uint8, device=k_cache.device)
++    dim = 128 if is_int8_packed else k_cache.shape[3]
++    if not torch.cuda.is_current_stream_capturing() and columns > 0:
++        ws = _get_qsa_prefill_ws(k_cache.device)
++        alloc_cols = max(columns, min(capacity_columns or columns, 262144))
++        keys = _qsa_ensure_1d(ws, "keys", alloc_cols * dim, k_cache.dtype, k_cache.device)[: columns * dim].view(columns, dim)
++        valid = _qsa_ensure_1d(ws, "valid", alloc_cols, torch.uint8, k_cache.device)[:columns]
++    else:
++        keys = torch.empty((columns, dim), dtype=k_cache.dtype, device=k_cache.device)
++        valid = torch.empty(columns, dtype=torch.uint8, device=k_cache.device)
+     if columns:
+-        _qsa_gather_single_request_keys_kernel[(columns,)](
+-            k_cache,
+-            page_table[0],
+-            keys,
+-            valid,
+-            k_cache.stride(0),
+-            k_cache.stride(1),
+-            k_cache.stride(3),
+-            page_table.stride(1),
+-            keys.stride(0),
+-            columns,
+-            k_cache.shape[0],
+-            PAGE_SIZE=k_cache.shape[1],
+-            PAGE_TABLE_WIDTH=page_table.shape[1],
+-            HEAD_DIM=k_cache.shape[3],
+-            BLOCK_D=triton.next_power_of_2(k_cache.shape[3]),
+-            num_warps=4,
+-        )
++        if is_int8_packed:
++            _qsa_gather_single_request_keys_int8_kernel[(columns,)](
++                k_cache,
++                page_table[0],
++                keys,
++                valid,
++                k_cache.stride(0) * 2,
++                page_table.stride(1),
++                keys.stride(0),
++                columns,
++                k_cache.shape[0],
++                PAGE_SIZE=k_cache.shape[1],
++                PAGE_TABLE_WIDTH=page_table.shape[1],
++                HEAD_DIM=dim,
++                BLOCK_D=triton.next_power_of_2(dim),
++                num_warps=4,
++            )
++        else:
++            _qsa_gather_single_request_keys_kernel[(columns,)](
++                k_cache,
++                page_table[0],
++                keys,
++                valid,
++                k_cache.stride(0),
++                k_cache.stride(1),
++                k_cache.stride(3),
++                page_table.stride(1),
++                keys.stride(0),
++                columns,
++                k_cache.shape[0],
++                PAGE_SIZE=k_cache.shape[1],
++                PAGE_TABLE_WIDTH=page_table.shape[1],
++                HEAD_DIM=dim,
++                BLOCK_D=triton.next_power_of_2(dim),
++                num_warps=4,
++            )
+     return keys, valid
+ 
+ 
+@@ -1484,36 +1635,53 @@ def _qsa_mqa_cublas(
+     keys: torch.Tensor,
+     key_valid: torch.Tensor,
+     visible: torch.Tensor,
++    logits_out: torch.Tensor | None = None,
++    scores_ws: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Score one request with Volta Tensor Cores and a fused QSA epilogue."""
+ 
+     rows, num_heads, head_dim = q.shape
+     columns = keys.shape[0]
+-    logits = torch.empty((rows, columns), dtype=torch.float32, device=q.device)
++    if logits_out is not None:
++        logits = logits_out
++    else:
++        logits = torch.empty((rows, columns), dtype=torch.float32, device=q.device)
+     if not rows or not columns:
+         return logits, visible
+ 
+     q2 = q.reshape(rows * num_heads, head_dim)
+     bytes_per_column = max(1, q2.shape[0] * torch.float32.itemsize)
++    tile_mb_bytes = sparse_policy().value("qsa_score_tile_mb") * 1024 * 1024
++    if scores_ws is not None:
++        tile_mb_bytes = min(tile_mb_bytes, scores_ws.numel() * scores_ws.element_size())
+     tile_columns = max(
+         256,
+         min(
+             columns,
+-            (sparse_policy().value("qsa_score_tile_mb") * 1024 * 1024)
+-            // bytes_per_column,
++            tile_mb_bytes // bytes_per_column,
+         ),
+     )
+     tile_columns = max(256, tile_columns // 256 * 256)
+     for column_start in range(0, columns, tile_columns):
+         column_stop = min(column_start + tile_columns, columns)
+         width = column_stop - column_start
+-        # FP16 inputs, FP32 accumulation/output. This still selects Volta HMMA
+-        # through cuBLAS while avoiding an FP16 round trip before top-k.
+-        scores = torch.mm(
+-            q2,
+-            keys[column_start:column_stop].t(),
+-            out_dtype=torch.float32,
+-        )
++        need = q2.shape[0] * width
++        if scores_ws is not None and need <= scores_ws.numel():
++            scores = scores_ws[:need].view(q2.shape[0], width)
++            torch.mm(
++                q2,
++                keys[column_start:column_stop].t(),
++                out=scores,
++                out_dtype=torch.float32,
++            )
++        else:
++            # FP16 inputs, FP32 accumulation/output. This still selects Volta HMMA
++            # through cuBLAS while avoiding an FP16 round trip before top-k.
++            scores = torch.mm(
++                q2,
++                keys[column_start:column_stop].t(),
++                out_dtype=torch.float32,
++            )
+         _qsa_relu_headsum_visible_kernel[(rows, triton.cdiv(width, 256))](
+             scores,
+             visible,
+@@ -1529,7 +1697,6 @@ def _qsa_mqa_cublas(
+             BLOCK_N=256,
+             num_warps=4,
+         )
+-        # The next cuBLAS tile must not retain this tile's score allocation.
+         del scores
+     return logits, visible
+ 
+@@ -1828,7 +1995,7 @@ def qsa_select_paged_tokens(
+             # every bounded logits chunk below. Generic, short-work and
+             # multi-request batches keep the paged Triton fallback.
+             contiguous_keys, key_valid = _qsa_gather_single_request_keys(
+-                k_cache, page_table, score_columns
++                k_cache, page_table, score_columns, capacity_columns=capacity_columns
+             )
+         else:
+             score_columns = bounded_columns
+@@ -1902,15 +2069,29 @@ def qsa_select_paged_tokens(
+     # cuBLAS and paged paths. Startup profiling skips attention, so this
+     # transient is not in the KV budget; the default 64 MiB tile preserves the
+     # existing 128 MiB limit.
+-    logits_bytes = min(
+-        _LOGITS_WORKSPACE_BYTES,
+-        2 * sparse_policy().value("qsa_score_tile_mb") * 1024**2,
+-    )
++    score_tile_bytes = sparse_policy().value("qsa_score_tile_mb") * 1024**2
++    logits_bytes = min(_LOGITS_WORKSPACE_BYTES, 2 * score_tile_bytes)
+     rows_per_chunk = max(1, logits_bytes // max(score_columns * 4, 1))
+     chunk_rows = min(rows, rows_per_chunk)
+-    blocks_buffer = torch.empty(
+-        (tp_step or chunk_rows, block_topk), dtype=torch.int32, device=q.device
+-    )
++    capturing = torch.cuda.is_current_stream_capturing()
++    logits_ws = None
++    scores_ws = None
++    if not capturing and (contiguous_keys is not None or rows > 64):
++        ws = _get_qsa_prefill_ws(q.device)
++        logits_elems = max(logits_bytes // 4, score_columns)
++        logits_ws = _qsa_ensure_1d(ws, "logits", logits_elems, torch.float32, q.device)
++        if contiguous_keys is not None:
++            scores_ws = _qsa_ensure_1d(
++                ws, "scores", score_tile_bytes // 4, torch.float32, q.device
++            )
++        b_rows = tp_step or chunk_rows
++        blocks_buffer = _qsa_ensure_1d(
++            ws, "blocks", max(b_rows, 8192) * block_topk, torch.int32, q.device
++        )[: b_rows * block_topk].view(b_rows, block_topk)
++    else:
++        blocks_buffer = torch.empty(
++            (tp_step or chunk_rows, block_topk), dtype=torch.int32, device=q.device
++        )
+     exact_topk = _use_sm70_qsa_lexicographic_topk(block_topk)
+     topk_workspace = (
+         None
+@@ -1951,11 +2132,19 @@ def qsa_select_paged_tokens(
+         if not fused_done:
+             if contiguous_keys is not None and key_valid is not None:
+                 assert all_visible is not None
++                cur_rows = row_end - row_start
++                l_out = (
++                    logits_ws[: cur_rows * score_columns].view(cur_rows, score_columns)
++                    if logits_ws is not None and cur_rows * score_columns <= logits_ws.numel()
++                    else None
++                )
+                 logits, visible_blocks = _qsa_mqa_cublas(
+                     q[row_slice],
+                     contiguous_keys,
+                     key_valid,
+                     all_visible[row_slice],
++                    logits_out=l_out,
++                    scores_ws=scores_ws,
+                 )
+             else:
+                 logits, visible_blocks = qsa_mqa_paged(
+@@ -3821,7 +4010,15 @@ def qsa_store_cache_rows(
+         if rows.shape[1] != 1:
+             raise ValueError("QSA cache rows must have one head")
+         rows = rows[:, 0]
+-    if rows.shape != (slot_mapping.numel(), cache.shape[3]):
++    is_int8_packed = (
++        cache.shape[3] == 65
++        and rows.ndim == 2
++        and rows.shape[1] == 128
++        and cache.dtype == torch.float16
++        and cache.shape[1] % 8 == 0
++    )
++    width = 128 if is_int8_packed else cache.shape[3]
++    if rows.shape != (slot_mapping.numel(), width):
+         raise ValueError("QSA cache rows and slots have incompatible shapes")
+     if not rows.shape[0]:
+         return
+@@ -3837,8 +4034,9 @@ def qsa_store_cache_rows(
+         rows.shape[0],
+         cache.shape[0],
+         PAGE_SIZE=cache.shape[1],
+-        WIDTH=cache.shape[3],
+-        BLOCK_D=triton.next_power_of_2(cache.shape[3]),
++        WIDTH=width,
++        BLOCK_D=triton.next_power_of_2(width),
++        IS_INT8_PACKED=is_int8_packed,
+         num_warps=4,
+     )
+ 
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_pre_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_pre_indexer.py
+index 8e52f7e..e506c78 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_pre_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_pre_indexer.py
+@@ -138,6 +138,7 @@ def _qsa_pre_indexer_kernel(
+     IS_K_MROPE: tl.constexpr,
+     CACHE_HAS_ROPE_POS: tl.constexpr,
+     CACHE_IS_FP16: tl.constexpr,
++    COMP_IS_INT8: tl.constexpr,
+     MROPE_H: tl.constexpr,
+     MROPE_W: tl.constexpr,
+ ):
+@@ -353,14 +354,42 @@ def _qsa_pre_indexer_kernel(
+             )
+             compressed_block = (compressed_slot // COMP_PAGE_SIZE).to(tl.int64)
+             compressed_row = compressed_slot % COMP_PAGE_SIZE
+-            tl.store(
+-                compressed_cache_ptr
+-                + compressed_block * compressed_cache_stride_block
+-                + compressed_row * compressed_cache_stride_token
+-                + dims,
+-                tl.reshape(y, (D,)),
+-                mask=valid,
+-            )
++            if COMP_IS_INT8:
++                y_f16 = tl.reshape(y, (D,)).to(tl.float16).to(tl.float32)
++                amax = tl.max(tl.abs(y_f16), axis=0)
++                scale_f16 = tl.maximum(amax * (1.0 / 127.0), 1.0e-6).to(tl.float16)
++                scale_f32 = scale_f16.to(tl.float32)
++                q_i8 = tl.clamp(
++                    tl.extra.cuda.libdevice.rint(y_f16 / scale_f32),
++                    -127.0,
++                    127.0,
++                ).to(tl.int8)
++                page_base_i8 = (
++                    compressed_cache_ptr.to(tl.pointer_type(tl.int8))
++                    + compressed_block * (compressed_cache_stride_block * 2)
++                )
++                tl.store(
++                    page_base_i8 + compressed_row * D + dims,
++                    q_i8,
++                    mask=valid,
++                )
++                scale_ptr = (page_base_i8 + COMP_PAGE_SIZE * D).to(
++                    tl.pointer_type(tl.float16)
++                )
++                tl.store(
++                    scale_ptr + compressed_row,
++                    scale_f16,
++                    mask=valid,
++                )
++            else:
++                tl.store(
++                    compressed_cache_ptr
++                    + compressed_block * compressed_cache_stride_block
++                    + compressed_row * compressed_cache_stride_token
++                    + dims,
++                    tl.reshape(y, (D,)),
++                    mask=valid,
++                )
+ 
+         if work_in_request == 0:
+             # This CTA may have just read historical rows from the circular buffer.
+@@ -454,8 +483,19 @@ def qsa_pre_indexer(
+     assert k.shape == (num_tokens, head_dim)
+     assert q.stride(-1) == 1
+     assert k.stride(-1) == 1
++    comp_is_int8 = (
++        compressed_cache.ndim == 4
++        and compressed_cache.shape[2:] == (1, 65)
++        and head_dim == 128
++        and compressed_cache.dtype == torch.float16
++    )
+     assert q.dtype == k.dtype == q_out.dtype
+     assert q.dtype == state_cache.dtype == compressed_cache.dtype
++    if comp_is_int8:
++        assert compressed_cache.shape[1] % 8 == 0
++        assert compressed_cache.stride(1) == 65
++    else:
++        assert compressed_cache.shape[-1] == head_dim
+     assert q.dtype in (torch.float16, torch.bfloat16)
+     assert q_out.stride(-1) == 1
+     assert cos_sin_cache.is_contiguous()
+@@ -539,10 +579,13 @@ def qsa_pre_indexer(
+         IS_K_MROPE=is_k_mrope,
+         CACHE_HAS_ROPE_POS=cache_has_rope_pos,
+         CACHE_IS_FP16=q.dtype == torch.float16,
++        COMP_IS_INT8=comp_is_int8,
+         MROPE_H=section[1],
+         MROPE_W=section[2],
+         num_warps=1,
+     )
+ 
+ 
++
++
+ __all__ = ["qsa_pre_indexer"]
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_shared_key.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_shared_key.py
+index 8e72663..cc497be 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_shared_key.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_shared_key.py
+@@ -91,6 +91,8 @@ def shared_key_reason(
+         return "requires_SM70"
+     if q.dtype != torch.float16 or cache.dtype != torch.float16:
+         return "requires_FP16_query_and_indexer_cache"
++    if cache.ndim != 4 or cache.shape[2] != 1 or cache.shape[3] not in (128, 65):
++        return "requires_indexer_cache_H1_D128_or_INT8_D65"
+     if not (min_rows <= q.shape[0] <= _MAX_ROWS and q.shape[1:] == (4, 128)):
+         return f"requires_M{min_rows}_{_MAX_ROWS}_H4_D128"
+     if not all(x.dtype == torch.int32 for x in (table, requests, lengths)):
 diff --git a/vllm/models/qwen4_exp/nvidia/ple_layer.py b/vllm/models/qwen4_exp/nvidia/ple_layer.py
 index fb78764..68e305e 100644
 --- a/vllm/models/qwen4_exp/nvidia/ple_layer.py
@@ -1978,10 +3564,18 @@ index fb78764..68e305e 100644
              packed_result_layout,
          )
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
-index 1c1c48c..51b6848 100644
+index 1c1c48c..35d7d2c 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa.py
-@@ -1387,24 +1387,52 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -1222,6 +1222,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         self._prealloc_gpu_page_cache: tuple[torch.Tensor, torch.Tensor] | None = None
+         if (
+             self.host_kv_enabled
++            and self.num_kv_heads == 1
+             and not self.host_kv_is_draft
+             and not self.host_kv_device_reference
+             and self.head_dim == 256
+@@ -1387,24 +1388,52 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
              ):
                  prealloc_cache = None
              self._prealloc_gpu_page_cache = None
@@ -2040,7 +3634,7 @@ index 1c1c48c..51b6848 100644
 +                        is_speculative_draft=self.host_kv_is_draft,
 +                        resolve_rows=max(32, min(64, self.host_kv_decode_rows)),
 +                        hot_fp8=self.host_kv_hot_fp8,
-+                        gpu_page_cache=prealloc_cache if h == 0 else None,
++                        gpu_page_cache=(),
 +                    )
 +                    for h in range(self.num_kv_heads)
 +                ]
@@ -2051,7 +3645,7 @@ index 1c1c48c..51b6848 100644
              if (
                  not self.host_kv_device_reference
                  and self.host_kv_prefill_stage_tokens > 0
-@@ -1439,23 +1467,32 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -1439,23 +1468,32 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          gate,
          workspace,
          lse=None,
@@ -2092,7 +3686,7 @@ index 1c1c48c..51b6848 100644
              for number, plan in enumerate(windows):
                  history, scales, staged_table = state.stage_history(
                      table, lengths, self.host_kv_prefill_stage_tokens, plan
-@@ -1827,17 +1864,72 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -1827,17 +1865,72 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
              output.copy_(merged)
              _qsa_output_gate(output, gate.view_as(output))
              return
@@ -2176,7 +3770,7 @@ index 1c1c48c..51b6848 100644
  
      def _host_kv_forward_local(
          self,
-@@ -1851,16 +1943,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -1851,16 +1944,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          gate,
          metadata=None,
          lse=None,
@@ -2198,7 +3792,7 @@ index 1c1c48c..51b6848 100644
              and query.shape[2] == 256
              and indices.shape[1] <= state.width
          ):
-@@ -1871,7 +1966,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -1871,7 +1967,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
  
              workspace = prefill_history_workspace(state)
          if workspace is None and getattr(self, "_host_kv_write_deferred", False):
@@ -2209,7 +3803,7 @@ index 1c1c48c..51b6848 100644
              self._host_kv_write_deferred = False
  
          if workspace is not None:
-@@ -2001,8 +2098,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -2001,8 +2099,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
              # Pages holding only this step's tokens are written into the stage
              # buffer directly (write_staged) instead of being copied back from
              # the host they were just written to.
@@ -2221,7 +3815,7 @@ index 1c1c48c..51b6848 100644
              upto = None
              if plan and new_kv is not None:
                  if len(plan) >= 7 and plan[6] is not None:
-@@ -2173,6 +2271,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -2173,6 +2272,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                          gate,
                          workspace,
                          lse=lse,
@@ -2229,7 +3823,7 @@ index 1c1c48c..51b6848 100644
                      )
                      logger.info_once(
                          "QSA prefill stages host history in %d windows.",
-@@ -2183,6 +2282,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -2183,6 +2283,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
              state.device_history_workspace is not None
              and state.device_history_hot
              and indices.shape[1] == state.width
@@ -2237,7 +3831,35 @@ index 1c1c48c..51b6848 100644
          ):
              # The native reader needs no staging: one resolve and one launch per
              # resolve_rows slice. Rows are independent, so slicing does not
-@@ -2479,7 +2579,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -2370,6 +2471,27 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             self.topk_indices_buffer[:num_tokens],
+             select=not dense,
+         )
++        if (
++            not dense
++            and self.indexer.layer_id == 3
++            and num_tokens >= 1024
++            and os.getenv("VLLM_SM70_QSA_LOG_UNIQUE_PAGES") == "1"
++            and not getattr(self, "_logged_unique_p4_524k", False)
++            and not torch.cuda.is_current_stream_capturing()
++        ):
++            seq_len_0 = int(side_metadata.seq_lens[0].item())
++            if 510000 <= seq_len_0 <= 530000:
++                self._logged_unique_p4_524k = True
++                for sl_m in (1024, 2048, min(num_tokens, 8192)):
++                    if sl_m <= num_tokens:
++                        idx_sl = selected[:sl_m]
++                        valid_toks = idx_sl[idx_sl >= 0]
++                        uniq_p4 = int(torch.unique(valid_toks >> 2).numel())
++                        tot_p4 = max(1, (seq_len_0 + 3) // 4)
++                        logger.info(
++                            "QSA_UNIQUE_PAGE4 layer=3 seq_len=%d M=%d unique_page4=%d total_page4=%d (%.1f%%)",
++                            seq_len_0, sl_m, uniq_p4, tot_p4, 100.0 * uniq_p4 / tot_p4,
++                        )
+         if selected.shape != (
+             num_tokens,
+             self.indexer.output_width,
+@@ -2479,7 +2601,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
              else:
                  state = self.host_kv
                  can_defer_host_write = bool(
@@ -2247,7 +3869,7 @@ index 1c1c48c..51b6848 100644
                      and state._gpu_cache_cap > 0
                      and self.host_kv_prefill_stage_tokens > 0
                      and not dense
-@@ -2494,7 +2595,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -2494,7 +2617,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                      )
                      self._host_kv_write_deferred = True
                  else:
@@ -2256,7 +3878,7 @@ index 1c1c48c..51b6848 100644
                          key[:num_tokens],
                          value[:num_tokens],
                          main_metadata.slot_mapping[:num_tokens],
-@@ -2550,7 +2651,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -2550,7 +2673,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
              self._host_kv_write_deferred = False
              deferred_kv = getattr(self, "_host_kv_new", None)
              if deferred_kv is not None:
@@ -2265,7 +3887,7 @@ index 1c1c48c..51b6848 100644
          # Drop transient per-step K/V slices so QKV backing storage is not
          # pinned across decode steps on all QSA layers.
          self._host_kv_new = None
-@@ -2708,7 +2809,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -2708,7 +2831,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          key = k.view(hidden_states.shape[0], self.num_kv_heads, self.head_dim)
          value = v.view(hidden_states.shape[0], self.num_kv_heads, self.head_dim)
          if self.host_kv_enabled:
@@ -2274,7 +3896,7 @@ index 1c1c48c..51b6848 100644
                  key[:num_tokens],
                  value[:num_tokens],
                  main_metadata.slot_mapping[:num_tokens],
-@@ -2802,7 +2903,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -2802,7 +2925,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          key = k.view(total_rows, self.num_kv_heads, self.head_dim)
          value = v.view(total_rows, self.num_kv_heads, self.head_dim)
  
@@ -2284,18 +3906,21 @@ index 1c1c48c..51b6848 100644
              value[:num_tokens],
              main_metadata.slot_mapping[:num_tokens],
 diff --git a/vllm/models/qwen4_exp/nvidia/sm70_fp16_gemv.py b/vllm/models/qwen4_exp/nvidia/sm70_fp16_gemv.py
-index 8f82cf1..f8989b2 100644
+index 8f82cf1..cb2f95f 100644
 --- a/vllm/models/qwen4_exp/nvidia/sm70_fp16_gemv.py
 +++ b/vllm/models/qwen4_exp/nvidia/sm70_fp16_gemv.py
-@@ -13,6 +13,7 @@ from __future__ import annotations
+@@ -11,8 +11,10 @@ linear path.
  
+ from __future__ import annotations
+ 
++import os
  from types import MethodType
  from typing import NamedTuple
 +import weakref
  
  import torch
  from torch import nn
-@@ -55,20 +56,32 @@ _SHARED_UP_SUFFIX = ".mlp.shared_expert.gate_up_proj"
+@@ -55,20 +57,32 @@ _SHARED_UP_SUFFIX = ".mlp.shared_expert.gate_up_proj"
  _ROLE_PLANS: tuple[tuple[str, tuple[int, int], _GemvPlan], ...] = (
      (_HC_DOWN_SUFFIX, (336, 10240), _GemvPlan(512, 4, 1)),
      (_HC_DOWN_SUFFIX, (272, 8192), _GemvPlan(512, 4, 1)),
@@ -2328,7 +3953,7 @@ index 8f82cf1..f8989b2 100644
  )
  
  # Retain the legacy two-argument custom-op behavior for external callers.
-@@ -309,7 +322,9 @@ def _mtp_active() -> bool:
+@@ -309,7 +323,9 @@ def _mtp_active() -> bool:
              return True
      cfg = get_current_vllm_config_or_none()
      spec = getattr(cfg, "speculative_config", None) if cfg is not None else None
@@ -2339,7 +3964,94 @@ index 8f82cf1..f8989b2 100644
  
  
  def _is_packed_row_major(tensor: torch.Tensor) -> bool:
-@@ -418,10 +433,77 @@ def _batch_piecewise(x: torch.Tensor) -> bool:
+@@ -399,6 +415,86 @@ _EMPTY_PARTIAL_FP16: dict[int, torch.Tensor] = {}
+ _EMPTY_PARTIAL_FP32: dict[int, torch.Tensor] = {}
+ 
+ 
++def _h2048_int8_qpn8_enabled() -> bool:
++    return os.environ.get("VLLM_SM70_QWEN4_H2048_INT8_QPN8", "0") == "1"
++
++
++def _dequant_qpn8_linear(
++    x: torch.Tensor,
++    codes: torch.Tensor,
++    scales: torch.Tensor,
++    col_start: int = 0,
++    col_end: int = 0,
++    bias: torch.Tensor | None = None,
++) -> torch.Tensor:
++    from vllm.model_executor.layers.quantization.sm70_dflash2_fp8 import (
++        _get_dequant_workspace,
++    )
++
++    k, n_total = int(codes.shape[0]), int(codes.shape[1])
++    ws = _get_dequant_workspace(codes.device, k * n_total)
++    dense_kn = ws[: k * n_total].view(k, n_total)
++    torch.ops._C.fp8_qpn8_dequantize_sm70_out(dense_kn, codes, scales)
++    w_kn = (
++        dense_kn[:, col_start:col_end]
++        if (col_end > 0 and (col_start != 0 or col_end != n_total))
++        else dense_kn
++    )
++    x2 = x.reshape(-1, k) if x.ndim != 2 else x
++    out = torch.mm(x2, w_kn)
++    if bias is not None:
++        out = out + bias
++    return out.reshape(*x.shape[:-1], out.shape[-1])
++
++
++def _qwen4_sm70_qpn8_linear(
++    x: torch.Tensor,
++    codes: torch.Tensor,
++    scales: torch.Tensor,
++    col_start: int,
++    col_end: int,
++    use_out_dispatch: bool,
++    bias: torch.Tensor | None = None,
++) -> torch.Tensor:
++    x2 = x.reshape(-1, x.shape[-1]) if x.ndim != 2 else x
++    if (
++        use_out_dispatch
++        and col_start == 0
++        and col_end == codes.shape[1]
++        and bias is None
++        and 1 <= x2.shape[0] <= 40
++        and x2.is_cuda
++        and x2.dtype == torch.float16
++        and x2.is_contiguous()
++        and hasattr(torch.ops._C, "fp8_qpn8_dispatch_sm70_out")
++    ):
++        out = x2.new_empty((x2.shape[0], col_end))
++        torch.ops._C.fp8_qpn8_dispatch_sm70_out(
++            out, 0, x2, codes, scales, 16, 2, False, False
++        )
++        return out.reshape(*x.shape[:-1], col_end)
++    return _dequant_qpn8_linear(x, codes, scales, col_start, col_end, bias)
++
++
++def _qwen4_sm70_qpn8_linear_fake(
++    x: torch.Tensor,
++    codes: torch.Tensor,
++    scales: torch.Tensor,
++    col_start: int,
++    col_end: int,
++    use_out_dispatch: bool,
++    bias: torch.Tensor | None = None,
++) -> torch.Tensor:
++    return x.new_empty((*x.shape[:-1], col_end - col_start))
++
++
++direct_register_custom_op(
++    op_name="qwen4_sm70_qpn8_linear",
++    op_func=_qwen4_sm70_qpn8_linear,
++    fake_impl=_qwen4_sm70_qpn8_linear_fake,
++)
++
++
+ def _in_pieces(x: torch.Tensor, width: int, fn) -> torch.Tensor:
+     """Apply a 2..16-row batch kernel to concurrent verification batches
+     in 10-row pieces (rows are independent)."""
+@@ -418,10 +514,77 @@ def _batch_piecewise(x: torch.Tensor) -> bool:
      )
  
  
@@ -2418,7 +4130,7 @@ index 8f82cf1..f8989b2 100644
      mtp_shared_ok = bool(
          _mtp_active()
          and packed is not None
-@@ -429,10 +511,10 @@ def _qwen38_sm70_shared_up(
+@@ -429,10 +592,10 @@ def _qwen38_sm70_shared_up(
          and not envs.VLLM_BATCH_INVARIANT
          and not torch.backends.cuda.matmul.allow_fp16_accumulation
          and x.ndim == 2
@@ -2431,7 +4143,7 @@ index 8f82cf1..f8989b2 100644
          )
          and x.is_cuda
          and x.dtype == torch.float16
-@@ -472,6 +554,8 @@ def _qwen38_sm70_shared_up(
+@@ -472,6 +635,8 @@ def _qwen38_sm70_shared_up(
              partial.dtype,
          )
          return out
@@ -2440,7 +4152,7 @@ index 8f82cf1..f8989b2 100644
      gate_up = torch.nn.functional.linear(x, weight)
      out = gate_up.new_empty((*gate_up.shape[:-1], inter))
      torch.ops._C.silu_and_mul(out, gate_up)
-@@ -481,7 +565,12 @@ def _qwen38_sm70_shared_up(
+@@ -481,7 +646,12 @@ def _qwen38_sm70_shared_up(
  def _qwen38_sm70_shared_up_fake(
      x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor | None
  ) -> torch.Tensor:
@@ -2454,7 +4166,7 @@ index 8f82cf1..f8989b2 100644
  
  
  direct_register_custom_op(
-@@ -779,6 +868,8 @@ def _dense_batch_limit(role: str, shape: tuple[int, ...]) -> int:
+@@ -779,6 +949,8 @@ def _dense_batch_limit(role: str, shape: tuple[int, ...]) -> int:
      if role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)) and shape in (
          (2560, 1536),
          (2048, 1024),
@@ -2463,7 +4175,7 @@ index 8f82cf1..f8989b2 100644
      ):
          return 8
      return 0
-@@ -794,7 +885,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
+@@ -794,7 +966,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
      mtp_out_2048 = bool(
          _mtp_active()
          and role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX))
@@ -2472,7 +4184,7 @@ index 8f82cf1..f8989b2 100644
      )
      mtp_out = mtp_out_2560 or mtp_out_2048
      limit = (
-@@ -813,7 +904,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
+@@ -813,7 +985,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
              mtp_out
              or not (
                  torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
@@ -2481,7 +4193,7 @@ index 8f82cf1..f8989b2 100644
                  and x.shape[0] < 8
              )
          )
-@@ -838,6 +929,10 @@ def _pack_gdn_input_weight(weight: torch.Tensor) -> torch.Tensor:
+@@ -838,6 +1010,10 @@ def _pack_gdn_input_weight(weight: torch.Tensor) -> torch.Tensor:
          (24, 2560),
          (3072, 2048),
          (16, 2048),
@@ -2492,7 +4204,7 @@ index 8f82cf1..f8989b2 100644
      ):
          raise ValueError("Unsupported packed GDN input weight")
      weight = weight.detach()
-@@ -856,6 +951,8 @@ def _pack_qsa_input_weight(weight: torch.Tensor) -> torch.Tensor:
+@@ -856,6 +1032,8 @@ def _pack_qsa_input_weight(weight: torch.Tensor) -> torch.Tensor:
          (640, 2560),
          (2560, 2048),
          (640, 2048),
@@ -2501,7 +4213,7 @@ index 8f82cf1..f8989b2 100644
      ):
          raise ValueError("Unsupported packed QSA input weight")
      k_groups = weight.shape[1] // 16
-@@ -872,13 +969,28 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
+@@ -872,13 +1050,28 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
      if packed_qkvz is None or packed_ba is None:
          return False
      valid_shapes = (
@@ -2537,7 +4249,7 @@ index 8f82cf1..f8989b2 100644
      )
      return bool(
          projection_policy().value("input_batch")
-@@ -888,7 +1000,13 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
+@@ -888,7 +1081,13 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
          # Let cuBLAS honor an explicit request for FP16 accumulation.
          and not torch.backends.cuda.matmul.allow_fp16_accumulation
          and x.ndim == 2
@@ -2552,7 +4264,7 @@ index 8f82cf1..f8989b2 100644
          and valid_shapes
          and x.is_cuda
          and x.dtype == torch.float16
-@@ -910,13 +1028,21 @@ def _can_use_packed_qsa_input(x, packed_qkv, packed_idx) -> bool:
+@@ -910,13 +1109,21 @@ def _can_use_packed_qsa_input(x, packed_qkv, packed_idx) -> bool:
      if packed_qkv is None or packed_idx is None:
          return False
      valid_shapes = (
@@ -2581,7 +4293,7 @@ index 8f82cf1..f8989b2 100644
      )
      return bool(
          layer_policy().batch_fastpath
-@@ -924,7 +1050,13 @@ def _can_use_packed_qsa_input(x, packed_qkv, packed_idx) -> bool:
+@@ -924,7 +1131,13 @@ def _can_use_packed_qsa_input(x, packed_qkv, packed_idx) -> bool:
          and not torch.backends.cuda.matmul.allow_fp16_accumulation
          and hasattr(torch.ops._C, "qwen38_qsa_input_batch_sm70_out")
          and x.ndim == 2
@@ -2596,12 +4308,15 @@ index 8f82cf1..f8989b2 100644
          and valid_shapes
          and x.is_cuda
          and x.dtype == torch.float16
-@@ -948,9 +1080,15 @@ def _qwen38_sm70_fp16_gdn_input(
+@@ -948,9 +1161,18 @@ def _qwen38_sm70_fp16_gdn_input(
      packed_qkvz: torch.Tensor | None = None,
      packed_ba: torch.Tensor | None = None,
  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
 -    heads = ba_weight.shape[0] // 2
-+    if qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_ba is not None:
++    if qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_qkvz.dtype == torch.uint8:
++        qkvz_n = packed_qkvz.shape[1]
++        ba_n = ba_weight.shape[0]
++    elif qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_ba is not None:
 +        qkvz_n = packed_qkvz.shape[0] * 32
 +        ba_n = packed_ba.shape[0] * 32
 +    else:
@@ -2614,7 +4329,7 @@ index 8f82cf1..f8989b2 100644
      if (
          packed_qkvz is not None
          and packed_ba is not None
-@@ -1021,9 +1159,15 @@ def _qwen38_sm70_fp16_gdn_input(
+@@ -1021,11 +1243,26 @@ def _qwen38_sm70_fp16_gdn_input(
          logger.info_once("SM70 Qwen3.8 checkpoint-FP16 batched GDN input enabled.")
          return qkv, z, b, a
      m1_pair_ok = (
@@ -2626,20 +4341,36 @@ index 8f82cf1..f8989b2 100644
 +        or (qkvz_weight.shape == (12288, 2048) and ba_weight.shape == (64, 2048))
 +    )
      if not (m1_pair_ok and _runtime_ok(x, qkvz_weight) and _runtime_ok(x, ba_weight)):
-+        if qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_ba is not None:
-+            qkvz_weight = _unpack_packed_weight(packed_qkvz, 0, qkvz_n)
-+            ba_weight = _unpack_packed_weight(packed_ba, 0, ba_n)
-         qkvz = torch.nn.functional.linear(x, qkvz_weight)
-         ba = torch.nn.functional.linear(x, ba_weight)
+-        qkvz = torch.nn.functional.linear(x, qkvz_weight)
+-        ba = torch.nn.functional.linear(x, ba_weight)
++        if (
++            qkvz_weight.numel() == 0
++            and packed_qkvz is not None
++            and packed_ba is not None
++            and packed_qkvz.dtype == torch.uint8
++        ):
++            qkvz = _dequant_qpn8_linear(x, packed_qkvz, packed_ba)
++            ba = torch.nn.functional.linear(x, ba_weight)
++        else:
++            if qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_ba is not None:
++                qkvz_weight = _unpack_packed_weight(packed_qkvz, 0, qkvz_n)
++                ba_weight = _unpack_packed_weight(packed_ba, 0, ba_n)
++            qkvz = torch.nn.functional.linear(x, qkvz_weight)
++            ba = torch.nn.functional.linear(x, ba_weight)
          if _can_fuse_gdn_projection_split(qkvz, ba):
-@@ -1066,11 +1210,16 @@ def _qwen38_sm70_fp16_gdn_input_fake(
+             logger.info_once("SM70 GDN batched projection split-copy fusion enabled.")
+             return _split_gdn_projection_outputs(qkvz, ba)
+@@ -1066,11 +1303,19 @@ def _qwen38_sm70_fp16_gdn_input_fake(
      packed_qkvz: torch.Tensor | None = None,
      packed_ba: torch.Tensor | None = None,
  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
 -    del packed_qkvz, packed_ba
      batch_shape = x.shape[:-1]
 -    heads = ba_weight.shape[0] // 2
-+    if qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_ba is not None:
++    if qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_qkvz.dtype == torch.uint8:
++        qkvz_n = packed_qkvz.shape[1]
++        ba_n = ba_weight.shape[0]
++    elif qkvz_weight.numel() == 0 and packed_qkvz is not None and packed_ba is not None:
 +        qkvz_n = packed_qkvz.shape[0] * 32
 +        ba_n = packed_ba.shape[0] * 32
 +    else:
@@ -2652,13 +4383,21 @@ index 8f82cf1..f8989b2 100644
      return (
          x.new_empty((*batch_shape, qkv_width)),
          x.new_empty((*batch_shape, z_width)),
-@@ -1094,8 +1243,12 @@ def _qwen38_sm70_fp16_qsa_input(
+@@ -1092,10 +1337,20 @@ def _qwen38_sm70_fp16_qsa_input(
+     idx_weight: torch.Tensor,
+     packed_qkv: torch.Tensor | None = None,
      packed_idx: torch.Tensor | None = None,
++    qkv_width: int = 0,
++    idx_width: int = 0,
  ) -> tuple[torch.Tensor, torch.Tensor]:
      batch_shape = x.shape[:-1]
 -    qkv_width = qkv_weight.shape[0]
 -    idx_width = idx_weight.shape[0]
-+    if qkv_weight.numel() == 0 and packed_qkv is not None and packed_idx is not None:
++    if qkv_weight.numel() == 0 and packed_qkv is not None and packed_qkv.dtype == torch.uint8:
++        if qkv_width <= 0 or idx_width <= 0:
++            idx_width = 640
++            qkv_width = packed_qkv.shape[1] - idx_width
++    elif qkv_weight.numel() == 0 and packed_qkv is not None and packed_idx is not None:
 +        qkv_width = packed_qkv.shape[0] * 32
 +        idx_width = packed_idx.shape[0] * 32
 +    else:
@@ -2667,7 +4406,7 @@ index 8f82cf1..f8989b2 100644
      x2 = x.reshape(-1, x.shape[-1]) if x.ndim != 2 else x
      if (
          packed_qkv is not None
-@@ -1169,8 +1322,11 @@ def _qwen38_sm70_fp16_qsa_input(
+@@ -1169,8 +1424,11 @@ def _qwen38_sm70_fp16_qsa_input(
              *batch_shape, idx_width
          )
      m1_pair_ok = (
@@ -2681,23 +4420,38 @@ index 8f82cf1..f8989b2 100644
      if m1_pair_ok and _runtime_ok(x2, qkv_weight) and _runtime_ok(x2, idx_weight):
          qkv = x2.new_empty((1, qkv_width))
          idx_qk = x2.new_empty((1, idx_width))
-@@ -1189,6 +1345,9 @@ def _qwen38_sm70_fp16_qsa_input(
+@@ -1189,6 +1447,17 @@ def _qwen38_sm70_fp16_qsa_input(
          return qkv.reshape(*batch_shape, qkv_width), idx_qk.reshape(
              *batch_shape, idx_width
          )
++    if (
++        qkv_weight.numel() == 0
++        and packed_qkv is not None
++        and packed_idx is not None
++        and packed_qkv.dtype == torch.uint8
++    ):
++        merged = _dequant_qpn8_linear(x, packed_qkv, packed_idx)
++        return merged[..., :qkv_width].contiguous(), merged[..., qkv_width:].contiguous()
 +    if qkv_weight.numel() == 0 and packed_qkv is not None and packed_idx is not None:
 +        qkv_weight = _unpack_packed_weight(packed_qkv, 0, qkv_width)
 +        idx_weight = _unpack_packed_weight(packed_idx, 0, idx_width)
      return (
          torch.nn.functional.linear(x, qkv_weight),
          torch.nn.functional.linear(x, idx_weight),
-@@ -1202,11 +1361,16 @@ def _qwen38_sm70_fp16_qsa_input_fake(
+@@ -1201,12 +1470,23 @@ def _qwen38_sm70_fp16_qsa_input_fake(
+     idx_weight: torch.Tensor,
      packed_qkv: torch.Tensor | None = None,
      packed_idx: torch.Tensor | None = None,
++    qkv_width: int = 0,
++    idx_width: int = 0,
  ) -> tuple[torch.Tensor, torch.Tensor]:
 -    del packed_qkv, packed_idx
      batch_shape = x.shape[:-1]
-+    if qkv_weight.numel() == 0 and packed_qkv is not None and packed_idx is not None:
++    if qkv_weight.numel() == 0 and packed_qkv is not None and packed_qkv.dtype == torch.uint8:
++        if qkv_width <= 0 or idx_width <= 0:
++            idx_width = 640
++            qkv_width = packed_qkv.shape[1] - idx_width
++    elif qkv_weight.numel() == 0 and packed_qkv is not None and packed_idx is not None:
 +        qkv_width = packed_qkv.shape[0] * 32
 +        idx_width = packed_idx.shape[0] * 32
 +    else:
@@ -2711,7 +4465,43 @@ index 8f82cf1..f8989b2 100644
      )
  
  
-@@ -1277,11 +1441,66 @@ def _mtp_batch_packing_allowed(layer: nn.Module, role: str) -> bool:
+@@ -1226,7 +1506,35 @@ def _make_qsa_side_projection(qkv_proj: nn.Module, idx_proj: nn.Module):
+                 idx_proj.weight,
+                 getattr(qkv_proj, "_sm70_qwen38_qsa_packed", None),
+                 getattr(idx_proj, "_sm70_qwen38_qsa_packed", None),
++                getattr(qkv_proj, "_sm70_orig_weight_n", 0),
++                getattr(idx_proj, "_sm70_orig_weight_n", 0),
++            )
++        packed_qkv = getattr(qkv_proj, "_sm70_qwen38_qsa_packed", None)
++        packed_idx = getattr(idx_proj, "_sm70_qwen38_qsa_packed", None)
++        if (
++            packed_qkv is not None
++            and packed_idx is not None
++            and packed_qkv.dtype == torch.uint8
++            and packed_idx.dtype == torch.float16
++            and qkv_proj.weight.numel() == 0
++        ):
++            if not torch.compiler.is_compiling():
++                from vllm._sm70_flashnext_prefill_ops import wait_hc_ag_peers_if_needed
++
++                wait_hc_ag_peers_if_needed(hidden_states)
++            qw = getattr(qkv_proj, "_sm70_orig_weight_n", 0) or (
++                packed_qkv.shape[1] - 640
++            )
++            merged = torch.ops.vllm.qwen4_sm70_qpn8_linear(
++                hidden_states,
++                packed_qkv,
++                packed_idx,
++                0,
++                int(packed_qkv.shape[1]),
++                False,
++                None,
+             )
++            return merged[..., :qw].contiguous(), merged[..., qw:].contiguous()
+         if (
+             getattr(qkv_proj, "_fn_packed_4224", False)
+             and getattr(qkv_proj, "bias", None) is None
+@@ -1277,11 +1585,66 @@ def _mtp_batch_packing_allowed(layer: nn.Module, role: str) -> bool:
      return reason is None
  
  
@@ -2778,7 +4568,7 @@ index 8f82cf1..f8989b2 100644
          if (
              getattr(layer, "_sm70_qwen38_dense_batch", False)
              and layer.weight.is_cuda
-@@ -1312,10 +1531,25 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+@@ -1312,10 +1675,25 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
                      .contiguous(),
                      persistent=False,
                  )
@@ -2805,7 +4595,7 @@ index 8f82cf1..f8989b2 100644
          if getattr(
              layer, "_sm70_mtp_prepare_router_batch", False
          ) and _mtp_batch_packing_allowed(layer, "router"):
-@@ -1324,11 +1558,14 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+@@ -1324,38 +1702,58 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
                  if not hasattr(torch.ops._C, "qwen38_router_batch_sm70_out"):
                      raise RuntimeError("Rebuild the SM70 extension for batch router")
                  config = get_current_vllm_config_or_none()
@@ -2825,9 +4615,19 @@ index 8f82cf1..f8989b2 100644
                  layer.register_buffer(
                      "_sm70_mtp_router_packed",
                      _router_batch_storage(weight, storage),
-@@ -1341,11 +1578,16 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+                     persistent=False,
+                 )
++        defer_h2048_qpn8 = tp1 and _h2048_int8_qpn8_enabled()
+         if getattr(layer, "_sm70_qwen38_prepare_qsa_batch", False):
+             weight = layer.weight
+             if (
+                 weight.is_cuda
                  and weight.dtype == torch.float16
                  and hasattr(torch.ops._C, "qwen38_qsa_input_batch_sm70_out")
++                and not (
++                    defer_h2048_qpn8
++                    and tuple(weight.shape) in ((9216, 2048), (640, 2048))
++                )
              ):
 +                orig_n = int(weight.shape[0])
                  layer.register_buffer(
@@ -2842,8 +4642,10 @@ index 8f82cf1..f8989b2 100644
          if not getattr(layer, "_sm70_qwen38_prepare_gdn_batch", False):
              return
          weight = layer.weight
-@@ -1353,9 +1595,14 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+         if not weight.is_cuda or weight.dtype != torch.float16:
              return  # The PLE-only/meta loader never executes this GPU route.
++        if defer_h2048_qpn8 and tuple(weight.shape) in ((12288, 2048), (64, 2048)):
++            return
          if not hasattr(torch.ops._C, "qwen38_gdn_input_batch_sm70_out"):
              raise RuntimeError("Rebuild the SM70 extension for batched GDN input")
 +        orig_n = int(weight.shape[0])
@@ -2857,10 +4659,21 @@ index 8f82cf1..f8989b2 100644
  
      def apply(
          self,
-@@ -1363,6 +1610,15 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
+@@ -1363,6 +1761,26 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
          x: torch.Tensor,
          bias: torch.Tensor | None = None,
      ) -> torch.Tensor:
++        qpn8_codes = getattr(layer, "_sm70_qwen4_qpn8_codes", None)
++        if qpn8_codes is not None:
++            return torch.ops.vllm.qwen4_sm70_qpn8_linear(
++                x,
++                qpn8_codes,
++                layer._sm70_qwen4_qpn8_scales,
++                layer._sm70_qwen4_qpn8_col_start,
++                layer._sm70_qwen4_qpn8_col_end,
++                layer._sm70_qwen4_qpn8_use_out_dispatch,
++                bias,
++            )
 +        if layer.weight.numel() == 0 and hasattr(layer, "_sm70_packed_attr"):
 +            packed = getattr(layer, layer._sm70_packed_attr)
 +            return torch.ops.vllm.qwen38_sm70_packed_linear(
@@ -2873,7 +4686,7 @@ index 8f82cf1..f8989b2 100644
          # The first dynamic compile sees prefill (M > 1). Keep the M=1
          # decision inside the opaque op so decode does not inherit a baked-in
          # prefill branch.
-@@ -1418,6 +1674,10 @@ def enable_qwen38_sm70_fp16_gemv(
+@@ -1418,6 +1836,10 @@ def enable_qwen38_sm70_fp16_gemv(
      module: nn.Module, dtype: torch.dtype, vllm_config=None
  ) -> None:
      """Replace admitted unquantized methods before checkpoint loading."""
@@ -2884,7 +4697,7 @@ index 8f82cf1..f8989b2 100644
      capability_ok = current_platform.is_device_capability((7, 0))
      contract_ok = _exact_runtime_contract(vllm_config)
      if capability_ok and contract_ok and dtype == torch.float16:
-@@ -1446,6 +1706,11 @@ def enable_qwen38_sm70_fp16_gemv(
+@@ -1446,6 +1868,11 @@ def enable_qwen38_sm70_fp16_gemv(
          )
          return
  
@@ -2896,7 +4709,7 @@ index 8f82cf1..f8989b2 100644
      replaced = 0
      batch_allowed = bool(
          layer_policy().batch_fastpath and _batch_runtime_contract(vllm_config)
-@@ -1468,7 +1733,7 @@ def enable_qwen38_sm70_fp16_gemv(
+@@ -1468,7 +1895,7 @@ def enable_qwen38_sm70_fp16_gemv(
  
              shared_batch = (
                  prefix.endswith(_SHARED_UP_SUFFIX)
@@ -2905,7 +4718,7 @@ index 8f82cf1..f8989b2 100644
                  and _mtp_batch_runtime_contract(vllm_config)
              )
          hcx_shared_pack = (
-@@ -1520,6 +1785,14 @@ def enable_qwen38_sm70_fp16_gemv(
+@@ -1520,6 +1947,14 @@ def enable_qwen38_sm70_fp16_gemv(
                          qkvz_weight.shape == (3072, 2048)
                          and ba_weight.shape == (16, 2048)
                      )
@@ -2920,7 +4733,7 @@ index 8f82cf1..f8989b2 100644
                  )
              )
              if not (
-@@ -1574,6 +1847,14 @@ def enable_qwen38_sm70_fp16_gemv(
+@@ -1574,6 +2009,14 @@ def enable_qwen38_sm70_fp16_gemv(
                          qkv_weight.shape == (2560, 2048)
                          and idx_weight.shape == (640, 2048)
                      )
@@ -2935,14 +4748,225 @@ index 8f82cf1..f8989b2 100644
                  )
              )
              if not (
-@@ -1634,6 +1915,7 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
+@@ -1624,19 +2067,68 @@ def enable_qwen38_sm70_fp16_gemv(
+         )
+ 
+ 
++def _attach_and_release_qpn8(
++    layer: nn.Module,
++    codes: torch.Tensor,
++    scales: torch.Tensor,
++    col_start: int,
++    col_end: int,
++    use_out_dispatch: bool,
++) -> None:
++    weight = layer.weight
++    dev_idx = weight.device.index or 0
++    old_ptr = int(weight.data_ptr())
++    from vllm import _sm70_flashnext_prefill_ops as fn_ops
++
++    for k in [
++        k
++        for k in fn_ops._PACKED_QSA_4224
++        if k[0] == dev_idx and (k[1] == old_ptr or k[2] == old_ptr)
++    ]:
++        fn_ops._PACKED_QSA_4224.pop(k, None)
++    if hasattr(layer, "_fn_packed_4224"):
++        layer._fn_packed_4224 = False
++    layer.register_buffer("_sm70_qwen4_qpn8_codes", codes, persistent=False)
++    layer.register_buffer("_sm70_qwen4_qpn8_scales", scales, persistent=False)
++    layer._sm70_qwen4_qpn8_col_start = col_start
++    layer._sm70_qwen4_qpn8_col_end = col_end
++    layer._sm70_qwen4_qpn8_use_out_dispatch = use_out_dispatch
++    layer._sm70_orig_weight_n = col_end - col_start
++    layer.register_parameter(
++        "weight", nn.Parameter(weight.new_empty((0,)), requires_grad=False)
++    )
++    if hasattr(layer, "_sm70_dense_state"):
++        del layer._sm70_dense_state
++
++
+ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
+-    """Prepare per-row K=128 signed-INT8 QPN8 decode buffers for H=2048 GDN/QSA.
++    """Prepare per-row K=128 signed-INT8 QPN8 buffers for H=2048 Qwen4.
+ 
+-    Replaces the 16-bit packed decode buffers with 1-byte K=128 signed-INT8
+-    QPN8 buffers (47 dB SQNR, cos > 0.99997 vs FP16), keeping original FP16
+-    weights intact for prefill and exact FP16 for GDN b/a projections.
++    Supports TP=4 online_qpn8 (dual buffers, FP16 prefill) and TP=1
++    VLLM_SM70_QWEN4_H2048_INT8_QPN8=1 (single-copy storage releasing FP16
++    weights while keeping exact FP16 for GDN b/a projections).
+     """
++    from vllm.distributed.parallel_state import (
++        get_tensor_model_parallel_world_size,
++        model_parallel_is_initialized,
++    )
++
++    online_qpn8 = bool(layer_policy().value("online_qpn8"))
++    tp1_h2048 = bool(
++        _h2048_int8_qpn8_enabled()
++        and (
++            not model_parallel_is_initialized()
++            or get_tensor_model_parallel_world_size() == 1
++        )
++    )
      if (
          not current_platform.is_device_capability(70)
          or envs.VLLM_BATCH_INVARIANT
-+        or not bool(layer_policy().value("online_qpn8"))
++        or not (online_qpn8 or tp1_h2048)
          or getattr(vllm_config.kernel_config.sm70_fp8, "qpn8", None) is False
          or not hasattr(torch.ops._C, "fp8_qpn8_prepare_sm70")
          or not hasattr(torch.ops._C, "fp8_qpn8_dispatch_ba_split_sm70_out")
++        or (tp1_h2048 and not hasattr(torch.ops._C, "fp8_qpn8_dequantize_sm70_out"))
+     ):
+         return 0
+     from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
+@@ -1658,14 +2150,36 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
+                 and isinstance(qkvz_w, torch.Tensor)
+                 and isinstance(ba_w, torch.Tensor)
+                 and qkvz_w.is_cuda
+-                and qkvz_w.dtype == torch.float16
+-                and tuple(qkvz_w.shape) == (3072, 2048)
+-                and tuple(ba_w.shape) == (16, 2048)
++                and ba_w.is_cuda
++                and qkvz_w.dtype == ba_w.dtype == torch.float16
+             ):
+-                codes, scales = prepare_row_group_int8_qpn8_weight(qkvz_w)
+-                qkvz.register_buffer("_sm70_qwen38_gdn_packed", codes, persistent=False)
+-                ba.register_buffer("_sm70_qwen38_gdn_packed", scales, persistent=False)
+-                gdn_count += 1
++                if (
++                    online_qpn8
++                    and tuple(qkvz_w.shape) == (3072, 2048)
++                    and tuple(ba_w.shape) == (16, 2048)
++                ):
++                    codes, scales = prepare_row_group_int8_qpn8_weight(qkvz_w)
++                    qkvz.register_buffer(
++                        "_sm70_qwen38_gdn_packed", codes, persistent=False
++                    )
++                    ba.register_buffer(
++                        "_sm70_qwen38_gdn_packed", scales, persistent=False
++                    )
++                    gdn_count += 1
++                elif (
++                    tp1_h2048
++                    and tuple(qkvz_w.shape) == (12288, 2048)
++                    and tuple(ba_w.shape) == (64, 2048)
++                ):
++                    codes, scales = prepare_row_group_int8_qpn8_weight(qkvz_w)
++                    qkvz.register_buffer(
++                        "_sm70_qwen38_gdn_packed", codes, persistent=False
++                    )
++                    ba.register_buffer(
++                        "_sm70_qwen38_gdn_packed", scales, persistent=False
++                    )
++                    _attach_and_release_qpn8(qkvz, codes, scales, 0, 12288, False)
++                    gdn_count += 1
+         if getattr(child, "sm70_side_projection", None) is not None:
+             qkv = getattr(child, "qkv_proj", None)
+             idx_proj = getattr(getattr(child, "indexer", None), "index_qk_proj", None)
+@@ -1679,17 +2193,41 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
+                 and qkv_w.is_cuda
+                 and idx_w.is_cuda
+                 and qkv_w.dtype == idx_w.dtype == torch.float16
+-                and tuple(qkv_w.shape) == (2560, 2048)
+-                and tuple(idx_w.shape) == (640, 2048)
+             ):
+-                merged = torch.cat((qkv_w, idx_w), dim=0).contiguous()
+-                codes, scales = prepare_row_group_int8_qpn8_weight(merged)
+-                del merged
+-                qkv.register_buffer("_sm70_qwen38_qsa_packed", codes, persistent=False)
+-                idx_proj.register_buffer(
+-                    "_sm70_qwen38_qsa_packed", scales, persistent=False
+-                )
+-                qsa_count += 1
++                if (
++                    online_qpn8
++                    and tuple(qkv_w.shape) == (2560, 2048)
++                    and tuple(idx_w.shape) == (640, 2048)
++                ):
++                    merged = torch.cat((qkv_w, idx_w), dim=0).contiguous()
++                    codes, scales = prepare_row_group_int8_qpn8_weight(merged)
++                    del merged
++                    qkv.register_buffer(
++                        "_sm70_qwen38_qsa_packed", codes, persistent=False
++                    )
++                    idx_proj.register_buffer(
++                        "_sm70_qwen38_qsa_packed", scales, persistent=False
++                    )
++                    qsa_count += 1
++                elif (
++                    tp1_h2048
++                    and tuple(qkv_w.shape) == (9216, 2048)
++                    and tuple(idx_w.shape) == (640, 2048)
++                ):
++                    merged = torch.cat((qkv_w, idx_w), dim=0).contiguous()
++                    codes, scales = prepare_row_group_int8_qpn8_weight(merged)
++                    del merged
++                    qkv.register_buffer(
++                        "_sm70_qwen38_qsa_packed", codes, persistent=False
++                    )
++                    idx_proj.register_buffer(
++                        "_sm70_qwen38_qsa_packed", scales, persistent=False
++                    )
++                    _attach_and_release_qpn8(qkv, codes, scales, 0, 9216, False)
++                    _attach_and_release_qpn8(
++                        idx_proj, codes, scales, 9216, 9856, False
++                    )
++                    qsa_count += 1
+         prefix = getattr(child, "prefix", "")
+         if (
+             isinstance(child, LinearBase)
+@@ -1704,25 +2242,38 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
+                 isinstance(out_w, torch.Tensor)
+                 and out_w.is_cuda
+                 and out_w.dtype == torch.float16
+-                and tuple(out_w.shape) == (2048, 1024)
+                 and getattr(child, "bias", None) is None
+                 and hasattr(torch.ops._C, "fp8_qpn8_dispatch_sm70_out")
+             ):
+-                codes, scales = prepare_row_group_int8_qpn8_weight(out_w)
+-                child.register_buffer(
+-                    "_sm70_qwen4_out_qpn8_codes", codes, persistent=False
+-                )
+-                child.register_buffer(
+-                    "_sm70_qwen4_out_qpn8_scales", scales, persistent=False
+-                )
+-                out_count += 1
++                if online_qpn8 and tuple(out_w.shape) == (2048, 1024):
++                    codes, scales = prepare_row_group_int8_qpn8_weight(out_w)
++                    child.register_buffer(
++                        "_sm70_qwen4_out_qpn8_codes", codes, persistent=False
++                    )
++                    child.register_buffer(
++                        "_sm70_qwen4_out_qpn8_scales", scales, persistent=False
++                    )
++                    out_count += 1
++                elif tp1_h2048 and tuple(out_w.shape) == (2048, 4096):
++                    codes, scales = prepare_row_group_int8_qpn8_weight(out_w)
++                    child.register_buffer(
++                        "_sm70_qwen4_out_qpn8_codes", codes, persistent=False
++                    )
++                    child.register_buffer(
++                        "_sm70_qwen4_out_qpn8_scales", scales, persistent=False
++                    )
++                    _attach_and_release_qpn8(child, codes, scales, 0, 2048, True)
++                    out_count += 1
++    if tp1_h2048 and (gdn_count or qsa_count or out_count):
++        torch.cuda.empty_cache()
+     if gdn_count or qsa_count or out_count:
+         logger.info_once(
+-            "Prepared SM70 Qwen4 H=2048 K=128 signed-INT8 QPN8 decode buffers "
+-            "(%d GDN + %d QSA + %d out_proj; FP16 prefill & GDN b/a preserved).",
++            "Prepared SM70 Qwen4 H=2048 K=128 signed-INT8 QPN8 buffers "
++            "(%d GDN + %d QSA + %d out_proj; tp1_single_copy=%s, GDN b/a preserved).",
+             gdn_count,
+             qsa_count,
+             out_count,
++            tp1_h2048,
+         )
+     return gdn_count + qsa_count + out_count
+ 
 diff --git a/vllm/models/qwen4_exp/nvidia/sm70_fp16_hc.py b/vllm/models/qwen4_exp/nvidia/sm70_fp16_hc.py
 index 64e137e..29f8885 100644
 --- a/vllm/models/qwen4_exp/nvidia/sm70_fp16_hc.py
